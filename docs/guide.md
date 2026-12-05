@@ -338,6 +338,10 @@ and access to gated models (e.g. some Llama and Mistral releases).
 **Gated models**: for models behind a license agreement (e.g.
 `meta-llama/...`), visit the model's page on Hugging Face and accept the
 license while signed in. The token alone is not enough.
+Before starting vLLM, `relaylm setup` checks that your token can download
+the model. Auto-selection skips gated models you can't access and picks the
+next one that fits. An explicit `--models` choice stops with the steps to
+get access.
 
 **Security**: tokens grant read access to your Hugging Face account; treat
 them like passwords. The token is exposed in the container's environment

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 from click.testing import Result
@@ -32,9 +33,14 @@ def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
 
 
 def _run(
-    args: list[str], manager: MagicMock, hw: HardwareProfile = HW
+    args: list[str],
+    manager: MagicMock,
+    hw: HardwareProfile = HW,
+    access: str | Callable[[str, str | None], str] = "ok",
 ) -> tuple[Result, MagicMock]:
+    check = access if callable(access) else (lambda *_: access)
     with (
+        patch("relaylm.models.access.check_access", side_effect=check),
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
@@ -87,3 +93,37 @@ def test_rerun_with_running_container_keeps_saved_model() -> None:
     assert result.exit_code == 0, result.output
     specs = manager.reconcile.call_args.kwargs["specs"]
     assert [s.name for s in specs] == ["Qwen/Qwen3-8B"]
+
+
+def test_gated_model_fails_fast_with_steps() -> None:
+    manager = _manager()
+    result, _ = _run(
+        ["--models", "meta-llama/Llama-3.2-1B-Instruct"], manager, access="gated"
+    )
+    assert result.exit_code == 1
+    assert "huggingface.co/meta-llama/Llama-3.2-1B-Instruct" in result.output
+    manager.reconcile.assert_not_called()
+
+
+def test_missing_model_fails_fast() -> None:
+    manager = _manager()
+    result, _ = _run(["--models", "nobody/NoSuchModel"], manager, access="missing")
+    assert result.exit_code == 2
+    manager.reconcile.assert_not_called()
+
+
+def test_auto_selection_skips_gated_models() -> None:
+    from relaylm.models.selector import select_model
+
+    best = select_model(HW)
+    assert best is not None
+    manager = _manager()
+    result, _ = _run(
+        [],
+        manager,
+        access=lambda name, _tok: "gated" if name == best.name else "ok",
+    )
+    assert result.exit_code == 0, result.output
+    chosen = manager.reconcile.call_args.kwargs["specs"][0].name
+    assert chosen != best.name
+    assert f"Skipping {best.name}" in result.output

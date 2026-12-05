@@ -81,6 +81,8 @@ def setup(
     from relaylm.config.loader import load_config, save_config
     from relaylm.container.runtime import detect_runtime
     from relaylm.hardware.detector import detect
+    from relaylm.models.access import check_access, gated_help
+    from relaylm.models.registry import ModelSpec
     from relaylm.models.registry import find as find_spec
     from relaylm.models.selector import (
         resolve_specs,
@@ -123,6 +125,23 @@ def setup(
 
     manager = VLLMManager(runtime=rt, port=port)
 
+    hf_token = os.environ.get("HF_TOKEN")
+    if not hf_token and not yes:
+        typer.echo(
+            "Hugging Face token not set. A token enables higher download "
+            "rate limits and access to gated models "
+            "(see https://huggingface.co/settings/tokens). Press Enter to skip."
+        )
+        entered = getpass.getpass("HF_TOKEN (hidden, optional): ").strip()
+        hf_token = entered or None
+    if hf_token:
+        typer.echo("Using HF_TOKEN for Hugging Face authentication.")
+    else:
+        typer.echo(
+            "No HF_TOKEN set — downloads will be unauthenticated and rate-limited. "
+            "Set HF_TOKEN in your environment to authenticate."
+        )
+
     if models:
         model_list = [m.strip() for m in models.split(",")]
         invalid = validate_models(model_list)
@@ -145,6 +164,17 @@ def setup(
                     f"(~{spec.params_b:.1f}B FP16). Pass --max-model-len / "
                     f"--gpu-memory-util to tune if needed."
                 )
+        access = check_access(model_list[0], hf_token)
+        if access == "gated":
+            typer.echo("Error: " + gated_help(model_list[0], bool(hf_token)), err=True)
+            raise typer.Exit(code=1)
+        if access == "missing":
+            typer.echo(
+                f"Error: '{model_list[0]}' was not found on Hugging Face "
+                "(check the spelling; private repos also need HF_TOKEN).",
+                err=True,
+            )
+            raise typer.Exit(code=2)
     else:
         saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
         running = any(c.status == "running" for c in manager.find_existing())
@@ -154,7 +184,21 @@ def setup(
             typer.echo("vLLM is already running; keeping the configured model.")
             selected_specs = resolve_specs(saved[:1])
         else:
-            chosen = select_model(hardware)
+            skipped: list[str] = []
+
+            def _available(spec: ModelSpec) -> bool:
+                if check_access(spec.name, hf_token) in ("gated", "missing"):
+                    skipped.append(spec.name)
+                    return False
+                return True
+
+            chosen = select_model(hardware, is_available=_available)
+            for name in skipped:
+                typer.echo(
+                    f"Skipping {name}: gated model, your account has no access. "
+                    f"Accept the license at https://huggingface.co/{name} "
+                    "and set HF_TOKEN to use it."
+                )
             if chosen is None:
                 free_gb = hardware.primary_gpu_vram_free_gb
                 total_gb = hardware.primary_gpu_vram_gb
@@ -190,23 +234,6 @@ def setup(
         nonlocal free_vram_gb
         free_vram_gb = detect().primary_gpu_vram_free_gb
         return free_vram_gb
-
-    hf_token = os.environ.get("HF_TOKEN")
-    if not hf_token and not yes:
-        typer.echo(
-            "Hugging Face token not set. A token enables higher download "
-            "rate limits and access to gated models "
-            "(see https://huggingface.co/settings/tokens). Press Enter to skip."
-        )
-        entered = getpass.getpass("HF_TOKEN (hidden, optional): ").strip()
-        hf_token = entered or None
-    if hf_token:
-        typer.echo("Using HF_TOKEN for Hugging Face authentication.")
-    else:
-        typer.echo(
-            "No HF_TOKEN set — downloads will be unauthenticated and rate-limited. "
-            "Set HF_TOKEN in your environment to authenticate."
-        )
 
     typer.echo("Checking for existing vLLM container...")
 
