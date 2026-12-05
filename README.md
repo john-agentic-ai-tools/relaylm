@@ -35,8 +35,19 @@ uv tool install relaylm
 Or from source:
 
 ```bash
-pip install git+https://github.com/anomalyco/relaylm.git
+pip install git+https://github.com/john-agentic-ai-tools/relaylm.git
 ```
+
+Or run straight from a local checkout, without installing:
+
+```bash
+git clone https://github.com/john-agentic-ai-tools/relaylm.git
+cd relaylm
+uv run relaylm setup
+```
+
+`uv run` creates a project-local `.venv` with the dependencies on first use and
+runs your working copy, so code edits take effect on the next run.
 
 ## Quick Start
 

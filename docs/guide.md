@@ -72,7 +72,7 @@ uv tool install relaylm
 ### From source
 
 ```bash
-pip install git+https://github.com/anomalyco/relaylm.git
+pip install git+https://github.com/john-agentic-ai-tools/relaylm.git
 ```
 
 ### Verify installation
