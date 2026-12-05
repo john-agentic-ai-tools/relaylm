@@ -43,6 +43,21 @@ _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
 _MAX_MODEL_LEN_CAP = 8192  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
 
+# Coding agents always send tool definitions; vLLM rejects them unless a
+# tool-call parser for the model family is enabled. Gemma 3 has none in vLLM.
+_TOOL_PARSERS = (
+    ("Qwen/Qwen3", "hermes"),
+    ("meta-llama/Llama-3", "llama3_json"),
+    ("mistralai/", "mistral"),
+)
+
+
+def _tool_args(model_name: str) -> list[str]:
+    for prefix, parser in _TOOL_PARSERS:
+        if model_name.startswith(prefix):
+            return ["--enable-auto-tool-choice", "--tool-call-parser", parser]
+    return []
+
 
 @dataclass
 class VLLMOverrides:
@@ -124,6 +139,7 @@ def build_vllm_args(
             "--max-num-seqs",
             str(max_num_seqs),
             "--enforce-eager",
+            *_tool_args(primary.name),
         ]
     )
     return ResolvedVLLMArgs(
@@ -194,7 +210,7 @@ class VLLMManager:
             gpu=gpu,
             port=self.port,
             image=self.image,
-            extra_args=user_args,
+            extra_args=user_args + _tool_args(specs[0].name),
         )
 
     def image_exists(self) -> bool:

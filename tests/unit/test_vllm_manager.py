@@ -139,6 +139,47 @@ class TestBuildVllmArgs:
         r = vllm.build_vllm_args([a, b], total_vram_gb=8.0, free_vram_gb=6.7)
         assert r.args.count("--model") == 1
 
+    @pytest.mark.parametrize(
+        ("name", "parser"),
+        [
+            ("Qwen/Qwen3-0.6B", "hermes"),
+            ("meta-llama/Llama-3.2-1B-Instruct", "llama3_json"),
+            ("mistralai/Mistral-7B-Instruct-v0.3", "mistral"),
+        ],
+    )
+    def test_enables_tool_calls_for_known_families(
+        self, name: str, parser: str
+    ) -> None:
+        # Without these flags vLLM rejects every coding-agent request.
+        spec = ModelSpec(name=name, params_b=0.6, hidden_size=1024, num_layers=24)
+        r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
+        i = r.args.index("--tool-call-parser")
+        assert r.args[i + 1] == parser
+        assert "--enable-auto-tool-choice" in r.args
+
+    def test_no_tool_flags_for_unknown_family(self) -> None:
+        spec = ModelSpec(
+            name="google/gemma-3-1b-it", params_b=1.0, hidden_size=1152, num_layers=26
+        )
+        r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
+        assert "--enable-auto-tool-choice" not in r.args
+
+
+def test_tool_flags_change_signature() -> None:
+    # Containers started before tool support must be recreated, not reused.
+    m = vllm.VLLMManager(runtime="docker")
+    qwen = ModelSpec(
+        name="Qwen/Qwen3-0.6B", params_b=0.6, hidden_size=1024, num_layers=28
+    )
+    before = vllm.compute_config_signature(
+        model_names=[qwen.name],
+        gpu=True,
+        port=m.port,
+        image=m.image,
+        extra_args=[],
+    )
+    assert m._signature([qwen], True, None) != before
+
 
 class TestStartContainer:
     def test_returns_id_and_resolved_on_success(

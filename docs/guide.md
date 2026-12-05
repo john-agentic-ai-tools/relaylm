@@ -427,7 +427,26 @@ If no supported agents are detected, the command lists Claude Code and OpenCode 
 After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:8000/v1`):
 
 - **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:8000`) and `env.ANTHROPIC_MODEL` to the served model id.
-- **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
+- **OpenCode** — add a provider to `~/.config/opencode/opencode.json` (on every OS, Windows included). Replace the model id with the one `relaylm setup` printed, and set `limit.context` to its context length (the `--max-model-len` value in the tuning lines):
+
+  ```json
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "provider": {
+      "relaylm": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "RelayLM",
+        "options": { "baseURL": "http://127.0.0.1:8000/v1" },
+        "models": {
+          "Qwen/Qwen3-0.6B": { "limit": { "context": 16384, "output": 2048 } }
+        }
+      }
+    },
+    "model": "relaylm/Qwen/Qwen3-0.6B"
+  }
+  ```
+
+  Without `limit`, OpenCode asks for 32,000 output tokens and vLLM rejects the request. OpenCode's own prompt and tools need more than 8,192 tokens of context. OpenCode also loads `~/.claude/CLAUDE.md` and Claude Code skills, which can push a small local model past its limit; set `OPENCODE_DISABLE_CLAUDE_CODE=1` to skip them.
 
 ### Dry run
 
