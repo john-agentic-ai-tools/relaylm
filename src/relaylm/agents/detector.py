@@ -205,20 +205,20 @@ def _detect_claude_code() -> CodingAgent:
     )
 
 
+_OPENCODE_CONFIG_NAMES = ("opencode.json", "opencode.jsonc")
+
+
 def _opencode_config_candidates() -> list[Path]:
     home = Path.home()
+    xdg_env = os.environ.get("XDG_CONFIG_HOME")
+    # OpenCode uses ~/.config/opencode on every OS, Windows included.
+    bases = [Path(xdg_env) if xdg_env else home / ".config"]
     if sys.platform == "win32":
         appdata_env = os.environ.get("APPDATA")
-        appdata = Path(appdata_env) if appdata_env else home / "AppData" / "Roaming"
-        return [appdata / "opencode" / "opencode.json"]
-    if sys.platform == "darwin":
-        return [
-            home / "Library" / "Application Support" / "opencode" / "opencode.json",
-            home / ".config" / "opencode" / "opencode.json",
-        ]
-    xdg_env = os.environ.get("XDG_CONFIG_HOME")
-    xdg_base = Path(xdg_env) if xdg_env else home / ".config"
-    return [xdg_base / "opencode" / "opencode.json"]
+        bases.append(Path(appdata_env) if appdata_env else home / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        bases.append(home / "Library" / "Application Support")
+    return [b / "opencode" / name for b in bases for name in _OPENCODE_CONFIG_NAMES]
 
 
 def _detect_opencode() -> CodingAgent:
@@ -248,7 +248,8 @@ def _detect_opencode() -> CodingAgent:
         appdata = win_home / "AppData" / "Roaming"
         npm_globals = appdata / "npm"
         for win_path in (
-            appdata / "opencode" / "opencode.json",
+            *(win_home / ".config" / "opencode" / n for n in _OPENCODE_CONFIG_NAMES),
+            *(appdata / "opencode" / n for n in _OPENCODE_CONFIG_NAMES),
             npm_globals / "opencode.cmd",
             npm_globals / "opencode",
         ):

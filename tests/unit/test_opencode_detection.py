@@ -19,38 +19,40 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setattr(detector, "_windows_native_version", lambda _: None)
 
 
+def _names(base: Path) -> list[Path]:
+    return [base / "opencode" / "opencode.json", base / "opencode" / "opencode.jsonc"]
+
+
 class TestOpencodeConfigCandidates:
     def test_linux_uses_xdg_default(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "linux")
-        candidates = _opencode_config_candidates()
-        assert candidates == [tmp_path / ".config" / "opencode" / "opencode.json"]
+        assert _opencode_config_candidates() == _names(tmp_path / ".config")
 
     def test_linux_respects_xdg_config_home(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "linux")
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "custom"))
-        candidates = _opencode_config_candidates()
-        assert candidates == [tmp_path / "custom" / "opencode" / "opencode.json"]
+        assert _opencode_config_candidates() == _names(tmp_path / "custom")
 
-    def test_macos_prefers_application_support_then_xdg(self, tmp_path, monkeypatch):
+    def test_macos_checks_xdg_then_application_support(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "darwin")
-        candidates = _opencode_config_candidates()
-        assert candidates == [
-            tmp_path / "Library" / "Application Support" / "opencode" / "opencode.json",
-            tmp_path / ".config" / "opencode" / "opencode.json",
+        assert _opencode_config_candidates() == [
+            *_names(tmp_path / ".config"),
+            *_names(tmp_path / "Library" / "Application Support"),
         ]
 
-    def test_windows_uses_appdata(self, tmp_path, monkeypatch):
+    def test_windows_checks_dot_config_then_appdata(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "win32")
         monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
-        candidates = _opencode_config_candidates()
-        assert candidates == [tmp_path / "Roaming" / "opencode" / "opencode.json"]
+        assert _opencode_config_candidates() == [
+            *_names(tmp_path / ".config"),
+            *_names(tmp_path / "Roaming"),
+        ]
 
     def test_windows_falls_back_to_home_appdata_roaming(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "win32")
-        candidates = _opencode_config_candidates()
-        assert candidates == [
-            tmp_path / "AppData" / "Roaming" / "opencode" / "opencode.json"
-        ]
+        assert _opencode_config_candidates()[2:] == _names(
+            tmp_path / "AppData" / "Roaming"
+        )
 
 
 class TestDetectOpencode:
@@ -86,6 +88,17 @@ class TestDetectOpencode:
         agent = _detect_opencode()
         assert agent.detected
         assert agent.detected_via == "config"
+        assert agent.install_path == str(cfg)
+
+    def test_detects_jsonc_config_in_dot_config_on_windows(
+        self, tmp_path, monkeypatch
+    ):
+        # Where OpenCode actually writes its config on Windows.
+        monkeypatch.setattr(detector.sys, "platform", "win32")
+        cfg = tmp_path / ".config" / "opencode" / "opencode.jsonc"
+        self._write_config(cfg)
+        agent = _detect_opencode()
+        assert agent.detected
         assert agent.install_path == str(cfg)
 
     def test_falls_back_to_path(self, tmp_path, monkeypatch):
