@@ -38,7 +38,10 @@ def _run(
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
-        patch("relaylm.agents.detector.detect_and_configure_agents", return_value=[]),
+        patch(
+            "relaylm.agents.detector.run_autoconfig",
+            return_value=MagicMock(summary="agents"),
+        ),
     ):
         result = runner.invoke(app, ["setup", "--yes", *args])
     return result, cls

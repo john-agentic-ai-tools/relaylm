@@ -406,41 +406,40 @@ When configured, the router uses the local vLLM instance as the primary inferenc
 
 ## Agent Configuration
 
-RelayLM can auto-detect and configure coding agents to use the local router as their inference endpoint.
+RelayLM detects supported coding agents on your machine and records them in its own config so the router can route requests to or from them. It does **not** modify the agents' own config files — you wire each agent at the local router endpoint yourself.
 
-### Claude Code
-
-If you have Claude Code installed (`~/.claude/settings.json` exists), running:
+### Autoconfig
 
 ```bash
-relaylm agents
+relaylm autoconfig
 ```
 
-will update your Claude configuration to point at the local router:
+This scans for Claude Code (`~/.claude/settings.json` or `claude` on PATH) and OpenCode (`~/.config/opencode/opencode.json` or `opencode` on PATH), creates a timestamped backup of `~/.config/relaylm/config.yml`, and writes an `agents.<name>` entry for each detected agent. The summary shows what was detected, what was written, and where the backup lives.
 
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
-    "ANTHROPIC_MODEL": "Qwen/Qwen3-8B"
-  }
-}
-```
+If no supported agents are detected, the command lists Claude Code and OpenCode as the currently supported tools and exits without changing anything.
 
-The previous file is kept as `settings.json.bak`. If the file is not plain
-JSON (for example it has comments), RelayLM leaves it alone and says so.
+### Pointing your agent at the local router
 
-### OpenCode
+After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:8000/v1`):
 
-If you have OpenCode installed (`~/.config/opencode/opencode.json` exists), RelayLM adds a `relaylm` provider (OpenAI-compatible, pointing at the local router) and sets `model` to `relaylm/<model>`. The previous file is kept as `opencode.json.bak`.
+- **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:8000`) and `env.ANTHROPIC_MODEL` to the served model id.
+- **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
 
-### Dry Run
-
-To see what would be changed without writing:
+### Dry run
 
 ```bash
-relaylm agents --dry-run
+relaylm autoconfig --dry-run
 ```
+
+Reports what would change without writing.
+
+### Revert
+
+```bash
+relaylm autoconfig revert
+```
+
+Restores `~/.config/relaylm/config.yml` from the most recent autoconfig backup.
 
 ---
 

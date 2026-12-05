@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "relaylm"
-version = "0.3.0"
+version = "0.3.1"
 description = "Single-command AI router environment bootstrap"
 requires-python = ">=3.11"
 license = "MIT"
@@ -27,6 +27,7 @@ dependencies = [
     "typer>=0.12",
     "pyyaml>=6.0",
     "keyring>=25.0",
+    "pydantic>=2.0",
 ]
 
 [project.urls]
