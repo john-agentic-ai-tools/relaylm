@@ -139,6 +139,47 @@ class TestBuildVllmArgs:
         r = vllm.build_vllm_args([a, b], total_vram_gb=8.0, free_vram_gb=6.7)
         assert r.args.count("--model") == 1
 
+    @pytest.mark.parametrize(
+        ("name", "parser"),
+        [
+            ("Qwen/Qwen3-0.6B", "hermes"),
+            ("meta-llama/Llama-3.2-1B-Instruct", "llama3_json"),
+            ("mistralai/Mistral-7B-Instruct-v0.3", "mistral"),
+        ],
+    )
+    def test_enables_tool_calls_for_known_families(
+        self, name: str, parser: str
+    ) -> None:
+        # Without these flags vLLM rejects every coding-agent request.
+        spec = ModelSpec(name=name, params_b=0.6, hidden_size=1024, num_layers=24)
+        r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
+        i = r.args.index("--tool-call-parser")
+        assert r.args[i + 1] == parser
+        assert "--enable-auto-tool-choice" in r.args
+
+    def test_no_tool_flags_for_unknown_family(self) -> None:
+        spec = ModelSpec(
+            name="google/gemma-3-1b-it", params_b=1.0, hidden_size=1152, num_layers=26
+        )
+        r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
+        assert "--enable-auto-tool-choice" not in r.args
+
+
+def test_tool_flags_change_signature() -> None:
+    # Containers started before tool support must be recreated, not reused.
+    m = vllm.VLLMManager(runtime="docker")
+    qwen = ModelSpec(
+        name="Qwen/Qwen3-0.6B", params_b=0.6, hidden_size=1024, num_layers=28
+    )
+    before = vllm.compute_config_signature(
+        model_names=[qwen.name],
+        gpu=True,
+        port=m.port,
+        image=m.image,
+        extra_args=[],
+    )
+    assert m._signature([qwen], True, None) != before
+
 
 class TestStartContainer:
     def test_returns_id_and_resolved_on_success(
@@ -583,3 +624,39 @@ class TestWaitUntilReady:
 
         assert ok is True
         assert status.call_count == 2
+
+
+class TestExplainStartupFailure:
+    # Snippets captured from vllm/vllm-openai v0.34 containers that died on startup.
+    GATED = (
+        "OSError: You are trying to access a gated repo.\n"
+        "Make sure to have access to it at https://huggingface.co/m/x.\n"
+        "401 Client Error.\n"
+    )
+    KV_CACHE = (
+        "ValueError: To serve at least one request with the model's max seq len "
+        "(40960), (4.38 GiB KV cache is needed, which is larger than the "
+        "available KV cache memory (3.55 GiB).\n"
+        "RuntimeError: Engine core initialization failed.\n"
+    )
+    PROFILING = (
+        "AssertionError: Error in memory profiling. Initial free memory 5.34 GiB, "
+        "current free memory 5.52 GiB.\n"
+    )
+
+    def test_gated_repo(self) -> None:
+        msg = vllm.explain_startup_failure(self.GATED, "m/x", has_token=False)
+        assert "accept the license" in msg and "HF_TOKEN" in msg
+
+    @pytest.mark.parametrize("logs", [KV_CACHE, PROFILING])
+    def test_out_of_gpu_memory(self, logs: str) -> None:
+        msg = vllm.explain_startup_failure(logs, "m/x", has_token=True)
+        assert "GPU memory" in msg and "--models" in msg
+
+    def test_unknown_error_shows_last_ten_lines(self) -> None:
+        logs = "\n".join(f"line {i}" for i in range(30)) + "\n\n"
+        msg = vllm.explain_startup_failure(logs, "m/x", has_token=True)
+        assert "line 29" in msg and "line 20" in msg and "line 19" not in msg
+
+    def test_no_logs(self) -> None:
+        assert "no logs" in vllm.explain_startup_failure("", "m/x", has_token=True)

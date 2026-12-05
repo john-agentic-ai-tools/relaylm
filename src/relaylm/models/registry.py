@@ -54,7 +54,7 @@ class ModelSpec:
         return int(2 * self.hidden_size * self.num_layers * self.bytes_per_param)
 
     def min_runtime_gb(self, context_tokens: int = 2048) -> float:
-        kv_gb = (self.kv_bytes_per_token * context_tokens) / 1e9
+        kv_gb = (self.kv_bytes_per_token * context_tokens) / 1024**3  # GiB, as VRAM
         return self.weights_gb + self.overhead_gb + kv_gb
 
 
@@ -133,6 +133,21 @@ REGISTRY: tuple[ModelSpec, ...] = (
         min_ram_gb=8.0,
     ),
 )
+
+# vLLM tool-call parser per model family. Gemma 3 has none in vLLM, so it
+# can't serve coding agents.
+_TOOL_PARSERS = (
+    ("Qwen/Qwen3", "hermes"),
+    ("meta-llama/Llama-3", "llama3_json"),
+    ("mistralai/", "mistral"),
+)
+
+
+def tool_parser(name: str) -> str | None:
+    for prefix, parser in _TOOL_PARSERS:
+        if name.startswith(prefix):
+            return parser
+    return None
 
 
 def find(name: str) -> ModelSpec | None:

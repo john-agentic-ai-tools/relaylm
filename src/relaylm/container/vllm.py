@@ -19,7 +19,8 @@ from relaylm.container.runtime import (
     stop_container,
     tail_logs,
 )
-from relaylm.models.registry import ModelSpec
+from relaylm.models.access import gated_help
+from relaylm.models.registry import ModelSpec, tool_parser
 
 WaitTick = Callable[[float, str | None], None]
 ConfirmFn = Callable[[str], bool]
@@ -39,8 +40,16 @@ CONFIG_LABEL = "relaylm.config"
 _UTIL_MIN = 0.05
 _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
-_MAX_MODEL_LEN_CAP = 8192  # hard ceiling so we don't reserve absurd KV space
+_MAX_MODEL_LEN_CAP = 32768  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
+
+def _tool_args(model_name: str) -> list[str]:
+    # Coding agents always send tool definitions; vLLM rejects them unless a
+    # tool-call parser for the model family is enabled.
+    parser = tool_parser(model_name)
+    if parser is None:
+        return []
+    return ["--enable-auto-tool-choice", "--tool-call-parser", parser]
 
 
 @dataclass
@@ -100,7 +109,7 @@ def build_vllm_args(
     if overrides.max_model_len is not None:
         max_model_len = int(overrides.max_model_len)
     elif primary.kv_bytes_per_token > 0 and kv_budget_gb > 0:
-        auto_len = int(kv_budget_gb * 1e9 / primary.kv_bytes_per_token)
+        auto_len = int(kv_budget_gb * 1024**3 / primary.kv_bytes_per_token)
         max_model_len = min(auto_len, _MAX_MODEL_LEN_CAP)
         # Floor to a sensible minimum so we either succeed or fall back early.
         max_model_len = max(512, max_model_len)
@@ -123,6 +132,7 @@ def build_vllm_args(
             "--max-num-seqs",
             str(max_num_seqs),
             "--enforce-eager",
+            *_tool_args(primary.name),
         ]
     )
     return ResolvedVLLMArgs(
@@ -193,7 +203,7 @@ class VLLMManager:
             gpu=gpu,
             port=self.port,
             image=self.image,
-            extra_args=user_args,
+            extra_args=user_args + _tool_args(specs[0].name),
         )
 
     def image_exists(self) -> bool:
@@ -390,3 +400,29 @@ class VLLMManager:
     @property
     def endpoint_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"
+
+
+# Phrases from real vLLM startup failures (vllm-openai v0.34).
+_GATED_MARKERS = ("gated repo",)
+_MEMORY_MARKERS = (
+    "out of memory",
+    "kv cache is needed",
+    "free memory on device",
+    "error in memory profiling",
+)
+
+
+def explain_startup_failure(logs: str, model_id: str, has_token: bool) -> str:
+    """Turn the logs of a vLLM container that died on startup into advice."""
+    lowered = logs.lower()
+    if any(m in lowered for m in _GATED_MARKERS):
+        return gated_help(model_id, has_token)
+    if any(m in lowered for m in _MEMORY_MARKERS):
+        return (
+            f"'{model_id}' did not fit in free GPU memory. Close other programs "
+            "using the GPU, or pick a smaller model with --models."
+        )
+    lines = [line for line in logs.splitlines() if line.strip()][-10:]
+    if not lines:
+        return "The container left no logs."
+    return "Last log lines:\n" + "\n".join(lines)

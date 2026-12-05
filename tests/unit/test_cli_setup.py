@@ -127,3 +127,18 @@ def test_auto_selection_skips_gated_models() -> None:
     chosen = manager.reconcile.call_args.kwargs["specs"][0].name
     assert chosen != best.name
     assert f"Skipping {best.name}" in result.output
+
+
+def test_setup_explains_why_container_exited() -> None:
+    manager = _manager()
+    manager.wait_until_ready.return_value = False
+    with (
+        patch("relaylm.container.runtime.container_status", return_value="exited"),
+        patch(
+            "relaylm.container.runtime.container_logs",
+            return_value="OSError: You are trying to access a gated repo.\n",
+        ),
+    ):
+        result, _ = _run(["--models", "Qwen/Qwen3-0.6B"], manager)
+    assert result.exit_code == 1
+    assert "gated model" in result.output

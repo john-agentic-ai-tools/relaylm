@@ -124,6 +124,18 @@ class TestOpencodeWsl2Detection:
         assert agent.detected_via == "wsl-windows-host"
         assert agent.install_path == str(cfg)
 
+    def test_detects_windows_host_dot_config_jsonc_on_wsl2(
+        self, tmp_path, linux_home, monkeypatch
+    ):
+        win_home_wsl = tmp_path / "mnt" / "c" / "Users" / "alice"
+        cfg = win_home_wsl / ".config" / "opencode" / "opencode.jsonc"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("{}")
+        monkeypatch.setattr(detector, "_wsl2_windows_home", lambda: win_home_wsl)
+        agent = _detect_opencode()
+        assert agent.detected_via == "wsl-windows-host"
+        assert agent.install_path == str(cfg)
+
     def test_linux_install_preferred_over_windows_host(
         self, tmp_path, linux_home, monkeypatch
     ):
