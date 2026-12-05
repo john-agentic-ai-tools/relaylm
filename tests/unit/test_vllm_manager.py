@@ -583,3 +583,39 @@ class TestWaitUntilReady:
 
         assert ok is True
         assert status.call_count == 2
+
+
+class TestExplainStartupFailure:
+    # Snippets captured from vllm/vllm-openai v0.34 containers that died on startup.
+    GATED = (
+        "OSError: You are trying to access a gated repo.\n"
+        "Make sure to have access to it at https://huggingface.co/m/x.\n"
+        "401 Client Error.\n"
+    )
+    KV_CACHE = (
+        "ValueError: To serve at least one request with the model's max seq len "
+        "(40960), (4.38 GiB KV cache is needed, which is larger than the "
+        "available KV cache memory (3.55 GiB).\n"
+        "RuntimeError: Engine core initialization failed.\n"
+    )
+    PROFILING = (
+        "AssertionError: Error in memory profiling. Initial free memory 5.34 GiB, "
+        "current free memory 5.52 GiB.\n"
+    )
+
+    def test_gated_repo(self) -> None:
+        msg = vllm.explain_startup_failure(self.GATED, "m/x", has_token=False)
+        assert "accept the license" in msg and "HF_TOKEN" in msg
+
+    @pytest.mark.parametrize("logs", [KV_CACHE, PROFILING])
+    def test_out_of_gpu_memory(self, logs: str) -> None:
+        msg = vllm.explain_startup_failure(logs, "m/x", has_token=True)
+        assert "GPU memory" in msg and "--models" in msg
+
+    def test_unknown_error_shows_last_ten_lines(self) -> None:
+        logs = "\n".join(f"line {i}" for i in range(30)) + "\n\n"
+        msg = vllm.explain_startup_failure(logs, "m/x", has_token=True)
+        assert "line 29" in msg and "line 20" in msg and "line 19" not in msg
+
+    def test_no_logs(self) -> None:
+        assert "no logs" in vllm.explain_startup_failure("", "m/x", has_token=True)

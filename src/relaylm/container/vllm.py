@@ -19,6 +19,7 @@ from relaylm.container.runtime import (
     stop_container,
     tail_logs,
 )
+from relaylm.models.access import gated_help
 from relaylm.models.registry import ModelSpec
 
 WaitTick = Callable[[float, str | None], None]
@@ -390,3 +391,29 @@ class VLLMManager:
     @property
     def endpoint_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"
+
+
+# Phrases from real vLLM startup failures (vllm-openai v0.34).
+_GATED_MARKERS = ("gated repo",)
+_MEMORY_MARKERS = (
+    "out of memory",
+    "kv cache is needed",
+    "free memory on device",
+    "error in memory profiling",
+)
+
+
+def explain_startup_failure(logs: str, model_id: str, has_token: bool) -> str:
+    """Turn the logs of a vLLM container that died on startup into advice."""
+    lowered = logs.lower()
+    if any(m in lowered for m in _GATED_MARKERS):
+        return gated_help(model_id, has_token)
+    if any(m in lowered for m in _MEMORY_MARKERS):
+        return (
+            f"'{model_id}' did not fit in free GPU memory. Close other programs "
+            "using the GPU, or pick a smaller model with --models."
+        )
+    lines = [line for line in logs.splitlines() if line.strip()][-10:]
+    if not lines:
+        return "The container left no logs."
+    return "Last log lines:\n" + "\n".join(lines)
