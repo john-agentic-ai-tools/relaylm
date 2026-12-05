@@ -23,6 +23,10 @@ def _hw_inputs() -> dict[str, float]:
     return {"total_vram_gb": 8.0, "free_vram_gb": 6.7}
 
 
+def _reconcile_inputs() -> dict[str, object]:
+    return {"total_vram_gb": 8.0, "free_vram_gb": lambda: 6.7}
+
+
 class TestConstructor:
     def test_uses_explicit_runtime(self) -> None:
         m = vllm.VLLMManager(runtime="podman")
@@ -76,7 +80,7 @@ class TestEnsureImage:
 class TestBuildVllmArgs:
     def test_auto_sizes_for_tight_8gb_card(self, primary_spec: ModelSpec) -> None:
         r = vllm.build_vllm_args([primary_spec], total_vram_gb=8.0, free_vram_gb=6.7)
-        # Util scales with free/total; clamped [0.70, 0.95].
+        # Util scales with free/total, capped at 0.95.
         assert 0.70 <= r.util <= 0.95
         # 0.6B model + 4 GB KV budget = plenty of context.
         assert r.max_model_len > 2048
@@ -124,12 +128,16 @@ class TestBuildVllmArgs:
         with pytest.raises(ValueError, match="at least one"):
             vllm.build_vllm_args([], total_vram_gb=8.0, free_vram_gb=6.0)
 
-    def test_emits_multiple_model_flags(self) -> None:
+    def test_util_never_exceeds_free_share(self, primary_spec: ModelSpec) -> None:
+        # 24 GB card, 14 GB free: asking for more than 14 GB makes vLLM quit.
+        r = vllm.build_vllm_args([primary_spec], total_vram_gb=24.0, free_vram_gb=14.0)
+        assert r.util * 24.0 <= 14.0
+
+    def test_emits_single_model_flag(self) -> None:
         a = ModelSpec(name="A", params_b=0.6, hidden_size=1024, num_layers=24)
         b = ModelSpec(name="B", params_b=0.6, hidden_size=1024, num_layers=24)
         r = vllm.build_vllm_args([a, b], total_vram_gb=8.0, free_vram_gb=6.7)
-        model_idxs = [i for i, t in enumerate(r.args) if t == "--model"]
-        assert len(model_idxs) == 2
+        assert r.args.count("--model") == 1
 
 
 class TestStartContainer:
@@ -289,14 +297,7 @@ class TestReconcile:
 
     def _matching_sig(self, manager: vllm.VLLMManager, primary: ModelSpec) -> str:
         # Compute the same signature reconcile will produce.
-        resolved = vllm.build_vllm_args([primary], total_vram_gb=8.0, free_vram_gb=6.7)
-        return vllm.compute_config_signature(
-            model_names=[primary.name],
-            gpu=False,
-            port=vllm.LOCAL_PORT,
-            image=vllm.VLLM_IMAGE,
-            extra_args=resolved.args,
-        )
+        return manager._signature([primary], False, None)
 
     def test_no_existing_creates_new(
         self, manager: vllm.VLLMManager, primary_spec: ModelSpec
@@ -304,7 +305,7 @@ class TestReconcile:
         start, ensure, shutdown = self._patches(manager, [])
         try:
             cid, reused, _ = manager.reconcile(
-                [primary_spec], assume_yes=True, **_hw_inputs()
+                [primary_spec], assume_yes=True, **_reconcile_inputs()
             )
         finally:
             patch.stopall()
@@ -322,7 +323,7 @@ class TestReconcile:
         )
         try:
             cid, reused, _ = manager.reconcile(
-                [primary_spec], assume_yes=True, **_hw_inputs()
+                [primary_spec], assume_yes=True, **_reconcile_inputs()
             )
         finally:
             patch.stopall()
@@ -339,7 +340,7 @@ class TestReconcile:
         )
         try:
             cid, reused, _ = manager.reconcile(
-                [primary_spec], assume_yes=True, **_hw_inputs()
+                [primary_spec], assume_yes=True, **_reconcile_inputs()
             )
         finally:
             patch.stopall()
@@ -360,7 +361,7 @@ class TestReconcile:
                     [primary_spec],
                     assume_yes=False,
                     confirm=lambda _: False,
-                    **_hw_inputs(),
+                    **_reconcile_inputs(),
                 )
         finally:
             patch.stopall()
@@ -375,7 +376,7 @@ class TestReconcile:
         start, ensure, shutdown = self._patches(manager, [("dead-id", "exited", sig)])
         try:
             cid, reused, _ = manager.reconcile(
-                [primary_spec], assume_yes=True, **_hw_inputs()
+                [primary_spec], assume_yes=True, **_reconcile_inputs()
             )
         finally:
             patch.stopall()
@@ -398,7 +399,7 @@ class TestReconcile:
         )
         try:
             cid, reused, _ = manager.reconcile(
-                [primary_spec], assume_yes=True, **_hw_inputs()
+                [primary_spec], assume_yes=True, **_reconcile_inputs()
             )
         finally:
             patch.stopall()
@@ -407,6 +408,55 @@ class TestReconcile:
         start.assert_not_called()
         shutdown_ids = sorted(c.args[0] for c in shutdown.call_args_list)
         assert shutdown_ids == ["stale-exit", "stale-run"]
+
+    def test_reuse_ignores_free_vram_drop(
+        self, manager: vllm.VLLMManager, primary_spec: ModelSpec
+    ) -> None:
+        # Our running container holds the VRAM, so free memory is now tiny.
+        # That must not make the healthy container look stale.
+        sig = self._matching_sig(manager, primary_spec)
+        start, ensure, shutdown = self._patches(manager, [("run", "running", sig)])
+        measure = MagicMock(return_value=0.5)
+        try:
+            cid, reused, resolved = manager.reconcile(
+                [primary_spec], assume_yes=True, total_vram_gb=8.0, free_vram_gb=measure
+            )
+        finally:
+            patch.stopall()
+        assert (cid, reused, resolved) == ("run", True, None)
+        measure.assert_not_called()
+
+    def test_measures_free_vram_after_shutdown(
+        self, manager: vllm.VLLMManager, primary_spec: ModelSpec
+    ) -> None:
+        order: list[str] = []
+        start, ensure, shutdown = self._patches(manager, [("old", "running", "x")])
+        shutdown.side_effect = lambda _id: order.append("shutdown")
+
+        def measure() -> float:
+            order.append("measure")
+            return 6.7
+
+        try:
+            manager.reconcile(
+                [primary_spec], assume_yes=True, total_vram_gb=8.0, free_vram_gb=measure
+            )
+        finally:
+            patch.stopall()
+        assert order == ["shutdown", "measure"]
+        assert start.call_args.kwargs["free_vram_gb"] == 6.7
+
+
+class TestPort:
+    def test_custom_port_used_for_publish_and_endpoint(
+        self, primary_spec: ModelSpec
+    ) -> None:
+        m = vllm.VLLMManager(runtime="docker", port=9000)
+        result = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch.object(vllm, "run_container", return_value=result) as rc:
+            m.start_container([primary_spec], **_hw_inputs())
+        assert rc.call_args.kwargs["ports"] == {9000: vllm.CONTAINER_PORT}
+        assert m.endpoint_url == "http://127.0.0.1:9000/v1"
 
 
 class TestWaitUntilReady:

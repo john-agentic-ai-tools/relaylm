@@ -1,6 +1,10 @@
 import json
+import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+Mutator = Callable[[dict[str, Any]], None]
 
 
 def _detect_claude_code() -> Path | None:
@@ -17,72 +21,66 @@ def _detect_opencode() -> Path | None:
     return None
 
 
-def _configure_claude_code(config_path: Path, endpoint_url: str, dry_run: bool) -> bool:
+def _update_json(config_path: Path, mutate: Mutator, dry_run: bool) -> str:
+    """Apply `mutate` to a JSON file. Returns the action taken.
+
+    Never overwrites a file it cannot parse (JSONC, typos): that would
+    destroy the user's settings. Keeps a `.bak` copy before writing.
+    """
     try:
         content = json.loads(config_path.read_text())
-    except (json.JSONDecodeError, FileNotFoundError):
-        content = {}
-
-    content["apiProvider"] = "anthropic"
-    content["customApiUrl"] = endpoint_url
-
+    except (json.JSONDecodeError, OSError):
+        return "Skipped (could not parse; edit it by hand)"
+    if not isinstance(content, dict):
+        return "Skipped (not a JSON object)"
+    mutate(content)
     if dry_run:
-        return True
-
+        return "Would configure"
+    shutil.copy2(config_path, config_path.with_name(config_path.name + ".bak"))
     config_path.write_text(json.dumps(content, indent=2))
-    return True
+    return "Configured"
 
 
-def _configure_opencode(config_path: Path, endpoint_url: str, dry_run: bool) -> bool:
-    try:
-        content = json.loads(config_path.read_text())
-    except (json.JSONDecodeError, FileNotFoundError):
-        content = {}
+def _configure_claude_code(
+    config_path: Path, endpoint_url: str, model: str, dry_run: bool
+) -> str:
+    def mutate(content: dict[str, Any]) -> None:
+        # Keys older RelayLM versions wrote; Claude Code never read them.
+        content.pop("apiProvider", None)
+        content.pop("customApiUrl", None)
+        env = content.setdefault("env", {})
+        # Claude Code appends /v1/messages itself.
+        env["ANTHROPIC_BASE_URL"] = endpoint_url.rstrip("/").removesuffix("/v1")
+        env["ANTHROPIC_MODEL"] = model
 
-    content["model"] = endpoint_url.rstrip("/") + "/chat/completions"
+    return _update_json(config_path, mutate, dry_run)
 
-    if dry_run:
-        return True
 
-    config_path.write_text(json.dumps(content, indent=2))
-    return True
+def _configure_opencode(
+    config_path: Path, endpoint_url: str, model: str, dry_run: bool
+) -> str:
+    def mutate(content: dict[str, Any]) -> None:
+        content.setdefault("provider", {})["relaylm"] = {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "RelayLM (local vLLM)",
+            "options": {"baseURL": endpoint_url.rstrip("/")},
+            "models": {model: {}},
+        }
+        content["model"] = f"relaylm/{model}"
+
+    return _update_json(config_path, mutate, dry_run)
 
 
 def detect_and_configure_agents(
-    endpoint_url: str, dry_run: bool = False
+    endpoint_url: str, model: str, dry_run: bool = False
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-
-    claude_config = _detect_claude_code()
-    if claude_config:
-        _configure_claude_code(claude_config, endpoint_url, dry_run)
-        action = "Would configure" if dry_run else "Configured"
-        results.append(
-            {
-                "agent": "claude-code",
-                "config_path": str(claude_config),
-                "action": action,
-            }
-        )
-    else:
-        results.append(
-            {"agent": "claude-code", "config_path": None, "action": "Not found"}
-        )
-
-    opencode_config = _detect_opencode()
-    if opencode_config:
-        _configure_opencode(opencode_config, endpoint_url, dry_run)
-        action = "Would configure" if dry_run else "Configured"
-        results.append(
-            {
-                "agent": "opencode",
-                "config_path": str(opencode_config),
-                "action": action,
-            }
-        )
-    else:
-        results.append(
-            {"agent": "opencode", "config_path": None, "action": "Not found"}
-        )
-
+    for agent, detect, configure in (
+        ("claude-code", _detect_claude_code, _configure_claude_code),
+        ("opencode", _detect_opencode, _configure_opencode),
+    ):
+        path = detect()
+        action = configure(path, endpoint_url, model, dry_run) if path else "Not found"
+        config_path = str(path) if path else None
+        results.append({"agent": agent, "config_path": config_path, "action": action})
     return results

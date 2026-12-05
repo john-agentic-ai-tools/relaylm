@@ -4,7 +4,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from relaylm.container.runtime import (
@@ -27,7 +27,6 @@ _EXITED_STATUSES = {"exited", "dead"}
 _STATUS_CHECK_EVERY = 3  # ticks
 
 VLLM_IMAGE = "vllm/vllm-openai:latest"
-VLLM_IMAGE_ROCM = "vllm/vllm-openai-rocm:latest"
 LOCAL_PORT = 8000
 CONTAINER_PORT = 8000
 
@@ -35,7 +34,9 @@ MANAGED_LABEL = "relaylm.managed"
 CONFIG_LABEL = "relaylm.config"
 
 # Tuning constants for auto-sized memory args.
-_UTIL_MIN = 0.70
+# Low floor: the selector already guarantees the model fits in free VRAM, and
+# asking vLLM for more than is free makes it refuse to start.
+_UTIL_MIN = 0.05
 _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
 _MAX_MODEL_LEN_CAP = 8192  # hard ceiling so we don't reserve absurd KV space
@@ -75,10 +76,9 @@ def build_vllm_args(
     free_vram_gb: float,
     overrides: VLLMOverrides | None = None,
 ) -> ResolvedVLLMArgs:
-    """Compute vLLM CLI flags from selected model(s) + measured VRAM.
+    """Compute vLLM CLI flags from the selected model + measured VRAM.
 
-    The primary model (specs[0]) drives the memory math; additional
-    models are loaded into the same budget at vLLM's discretion.
+    One vLLM process serves one model, so only specs[0] is used.
     """
     if not specs:
         raise ValueError("build_vllm_args requires at least one ModelSpec")
@@ -114,8 +114,6 @@ def build_vllm_args(
     )
 
     args: list[str] = ["--model", primary.name]
-    for s in specs[1:]:
-        args.extend(["--model", s.name])
     args.extend(
         [
             "--gpu-memory-utilization",
@@ -170,13 +168,33 @@ class ManagedContainer:
 
 
 class VLLMManager:
-    def __init__(self, runtime: str | None = None):
+    def __init__(self, runtime: str | None = None, port: int = LOCAL_PORT):
         detected = runtime or detect_runtime()
         if detected is None:
             raise RuntimeError("No container runtime found (install Podman or Docker)")
         self.runtime: str = detected
+        self.port = port
         self.image: str = VLLM_IMAGE
         self.container_id: str | None = None
+
+    def _signature(
+        self, specs: list[ModelSpec], gpu: bool, overrides: VLLMOverrides | None
+    ) -> str:
+        # Built from inputs only, never from flags derived from free VRAM:
+        # free VRAM drops while our own container runs, which would make a
+        # healthy container look stale on every re-run.
+        user_args = [
+            f"{k}={v}"
+            for k, v in asdict(overrides or VLLMOverrides()).items()
+            if v is not None
+        ]
+        return compute_config_signature(
+            model_names=[s.name for s in specs],
+            gpu=gpu,
+            port=self.port,
+            image=self.image,
+            extra_args=user_args,
+        )
 
     def image_exists(self) -> bool:
         return image_exists(self.runtime, self.image)
@@ -213,6 +231,10 @@ class VLLMManager:
         memory breakdown the CLI may want to echo.
         """
         env = {"HF_HOME": "/root/.cache/huggingface"}
+        if gpu:
+            # Make CUDA device 0 the same GPU as nvidia-smi index 0, which
+            # is the one we sized for.
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if hf_token:
             env["HF_TOKEN"] = hf_token
         volume = f"{Path.home() / '.cache' / 'huggingface'}:/root/.cache/huggingface"
@@ -222,20 +244,15 @@ class VLLMManager:
             free_vram_gb=free_vram_gb,
             overrides=overrides,
         )
-        model_names = [s.name for s in specs]
-        signature = compute_config_signature(
-            model_names=model_names,
-            gpu=gpu,
-            port=LOCAL_PORT,
-            image=self.image,
-            extra_args=resolved.args,
-        )
-        labels = {MANAGED_LABEL: "true", CONFIG_LABEL: signature}
+        labels = {
+            MANAGED_LABEL: "true",
+            CONFIG_LABEL: self._signature(specs, gpu, overrides),
+        }
 
         result = run_container(
             runtime=self.runtime,
             image=self.image,
-            ports={LOCAL_PORT: CONTAINER_PORT},
+            ports={self.port: CONTAINER_PORT},
             volumes=[volume],
             gpu=gpu,
             env=env,
@@ -260,33 +277,22 @@ class VLLMManager:
         *,
         gpu: bool = False,
         total_vram_gb: float,
-        free_vram_gb: float,
+        free_vram_gb: Callable[[], float],
         overrides: VLLMOverrides | None = None,
         hf_token: str | None = None,
         assume_yes: bool = False,
         confirm: ConfirmFn | None = None,
         on_pull_progress: PullProgress | None = None,
-    ) -> tuple[str, bool, ResolvedVLLMArgs]:
+    ) -> tuple[str, bool, ResolvedVLLMArgs | None]:
         """Reuse a matching running container or stop+recreate.
 
         Returns (container_id, reused, resolved_args). On reuse, image
-        pull and container creation are skipped entirely. On recreate,
-        ensure_image runs and the new container is started. Raises
+        pull and container creation are skipped and resolved_args is None.
+        On recreate, old containers are removed first and `free_vram_gb()`
+        is called after that, so their memory counts as free. Raises
         RuntimeError if the user declines a needed recreate.
         """
-        resolved = build_vllm_args(
-            specs,
-            total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
-            overrides=overrides,
-        )
-        desired_sig = compute_config_signature(
-            model_names=[s.name for s in specs],
-            gpu=gpu,
-            port=LOCAL_PORT,
-            image=self.image,
-            extra_args=resolved.args,
-        )
+        desired_sig = self._signature(specs, gpu, overrides)
         existing = self.find_existing()
 
         match = next(
@@ -302,7 +308,7 @@ class VLLMManager:
                 if c.id != match.id:
                     self.shutdown(c.id)
             self.container_id = match.id
-            return (match.id, True, resolved)
+            return (match.id, True, None)
 
         running_mismatch = [
             c for c in existing if c.status == "running" and c.signature != desired_sig
@@ -326,11 +332,11 @@ class VLLMManager:
             self.shutdown(c.id)
 
         self.ensure_image(on_progress=on_pull_progress)
-        new_id, _ = self.start_container(
+        new_id, resolved = self.start_container(
             specs,
             gpu=gpu,
             total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
+            free_vram_gb=free_vram_gb(),
             overrides=overrides,
             hf_token=hf_token,
         )
@@ -383,4 +389,4 @@ class VLLMManager:
 
     @property
     def endpoint_url(self) -> str:
-        return f"http://127.0.0.1:{LOCAL_PORT}/v1"
+        return f"http://127.0.0.1:{self.port}/v1"

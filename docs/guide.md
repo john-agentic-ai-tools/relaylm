@@ -30,7 +30,7 @@ GPU acceleration is recommended:
 
 - **NVIDIA**: Any CUDA-compatible GPU with 4 GB+ VRAM. More VRAM means
   RelayLM can pick a larger model automatically.
-- **AMD**: ROCm-compatible GPU.
+- **AMD**: not supported yet. RelayLM runs the CUDA vLLM image only.
 
 You do not need to pre-classify your hardware. At setup time RelayLM
 measures **free** GPU memory (not just total), looks up architectural
@@ -48,9 +48,6 @@ nproc
 
 # Check NVIDIA GPU total and free memory
 nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits
-
-# Check AMD GPU
-rocm-smi
 ```
 
 On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
@@ -211,7 +208,7 @@ relaylm setup [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--models TEXT` | Comma-separated model list (overrides auto-detection) |
+| `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
 | `--runtime TEXT` | Force container runtime: `podman` or `docker` |
 | `--port INTEGER` | Router port (default: 8000) |
@@ -226,7 +223,7 @@ defaults are auto-computed from your hardware and the selected model.
 #### Override Model Selection
 
 ```bash
-relaylm setup --models "Qwen/Qwen3-0.6B,mistralai/Mistral-7B-Instruct-v0.3"
+relaylm setup --models "mistralai/Mistral-7B-Instruct-v0.3"
 ```
 
 #### Force a Specific Runtime
@@ -423,14 +420,19 @@ will update your Claude configuration to point at the local router:
 
 ```json
 {
-  "apiProvider": "anthropic",
-  "customApiUrl": "http://127.0.0.1:8000/v1"
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+    "ANTHROPIC_MODEL": "Qwen/Qwen3-8B"
+  }
 }
 ```
 
+The previous file is kept as `settings.json.bak`. If the file is not plain
+JSON (for example it has comments), RelayLM leaves it alone and says so.
+
 ### OpenCode
 
-If you have OpenCode installed (`~/.config/opencode/opencode.json` exists), RelayLM will configure it to use the local endpoint as its model.
+If you have OpenCode installed (`~/.config/opencode/opencode.json` exists), RelayLM adds a `relaylm` provider (OpenAI-compatible, pointing at the local router) and sets `model` to `relaylm/<model>`. The previous file is kept as `opencode.json.bak`.
 
 ### Dry Run
 
@@ -516,12 +518,6 @@ nvidia-smi
 
 If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
 
-**AMD**:
-
-```bash
-# Verify ROCm is installed
-rocm-smi
-```
 
 ### API Key Errors
 

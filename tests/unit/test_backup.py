@@ -2,6 +2,7 @@ from pathlib import Path
 
 from relaylm.config.backup import (
     BACKUP_DIR,
+    KEEP_BACKUPS,
     create_backup,
     list_backups,
     restore_backup,
@@ -36,6 +37,17 @@ class TestBackup:
         assert len(backups) >= 1
         assert "timestamp" in backups[0]
         assert "path" in backups[0]
+
+    def test_keeps_only_newest_backups(self) -> None:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        for i in range(15):
+            (BACKUP_DIR / f"config-20000101T0000{i:02d}.yml").write_text("x")
+        config_path = BACKUP_DIR.parent / "config.yml"
+        config_path.write_text("version: 1\n")
+        newest = create_backup()
+        kept = sorted(BACKUP_DIR.glob("config-*.yml"))
+        assert len(kept) == KEEP_BACKUPS
+        assert newest in kept
 
     def test_restore_backup_returns_none_for_missing(self) -> None:
         assert restore_backup("nonexistent") is None

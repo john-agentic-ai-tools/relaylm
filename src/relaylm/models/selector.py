@@ -22,7 +22,7 @@ def select_model(
     safety_margin: float = SAFETY_MARGIN,
 ) -> ModelSpec | None:
     """Return the largest registry model that fits the hardware, or None."""
-    free_vram_gb = hardware.max_gpu_vram_free_gb
+    free_vram_gb = hardware.primary_gpu_vram_free_gb
     if free_vram_gb <= 0:
         return None
 

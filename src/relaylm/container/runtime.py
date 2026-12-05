@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import time
@@ -33,15 +34,11 @@ def detect_runtime() -> str | None:
     return None
 
 
-def _runtime_binary(runtime: str) -> str:
-    return runtime  # "podman" or "docker"
-
-
 def image_exists(runtime: str, image: str) -> bool:
     """Return True if the image is already present in the local store."""
     try:
         result = subprocess.run(
-            [_runtime_binary(runtime), "image", "inspect", image],
+            [runtime, "image", "inspect", image],
             capture_output=True,
             text=True,
             timeout=10,
@@ -61,10 +58,11 @@ def run_container(
     extra_args: list[str] | None = None,
     labels: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [_runtime_binary(runtime), "run", "-d", "--ipc=host"]
+    cmd = [runtime, "run", "-d", "--ipc=host"]
     if ports:
         for host_port, container_port in ports.items():
-            cmd.extend(["-p", f"{host_port}:{container_port}"])
+            # Loopback only: vLLM has no auth, so never expose it to the LAN.
+            cmd.extend(["-p", f"127.0.0.1:{host_port}:{container_port}"])
     if volumes:
         for v in volumes:
             cmd.extend(["-v", v])
@@ -76,12 +74,20 @@ def run_container(
         for k, v in labels.items():
             cmd.extend(["--label", f"{k}={v}"])
     if env:
-        for k, v in env.items():
-            cmd.extend(["-e", f"{k}={v}"])
+        # Pass names only; values travel via the child's environment so
+        # secrets like HF_TOKEN never show up in `ps` output.
+        for k in env:
+            cmd.extend(["-e", k])
     cmd.append(image)
     if extra_args:
         cmd.extend(extra_args)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**os.environ, **(env or {})},
+    )
 
 
 def list_managed_containers(
@@ -95,7 +101,7 @@ def list_managed_containers(
     try:
         result = subprocess.run(
             [
-                _runtime_binary(runtime),
+                runtime,
                 "ps",
                 "-a",
                 "--filter",
@@ -131,7 +137,7 @@ def pull_image(
     layer-progress line is observed. No hard timeout — pulls of multi-GB
     images legitimately take 10-30 minutes. Caller handles non-zero returns.
     """
-    cmd = [_runtime_binary(runtime), "pull", image]
+    cmd = [runtime, "pull", image]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -169,7 +175,7 @@ def container_status(runtime: str, container_id: str) -> str:
     try:
         result = subprocess.run(
             [
-                _runtime_binary(runtime),
+                runtime,
                 "inspect",
                 "--format",
                 "{{.State.Status}}",
@@ -194,7 +200,7 @@ def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
     """
     try:
         result = subprocess.run(
-            [_runtime_binary(runtime), "logs", "--tail", str(lines), container_id],
+            [runtime, "logs", "--tail", str(lines), container_id],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -212,12 +218,12 @@ def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
 
 
 def stop_container(runtime: str, container_id: str) -> subprocess.CompletedProcess[str]:
-    cmd = [_runtime_binary(runtime), "stop", container_id]
+    cmd = [runtime, "stop", container_id]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
 
 def remove_container(
     runtime: str, container_id: str
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [_runtime_binary(runtime), "rm", "-f", container_id]
+    cmd = [runtime, "rm", "-f", container_id]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=30)

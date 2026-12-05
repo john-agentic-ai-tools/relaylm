@@ -4,16 +4,12 @@ from pathlib import Path
 from relaylm.agents.detector import (
     _configure_claude_code,
     _configure_opencode,
-    _detect_claude_code,
     _detect_opencode,
     detect_and_configure_agents,
 )
 
-
-class TestDetectClaudeCode:
-    def test_returns_path_or_none(self) -> None:
-        result = _detect_claude_code()
-        assert result is None or result.name == "settings.json"
+URL = "http://localhost:8000/v1"
+MODEL = "Qwen/Qwen3-8B"
 
 
 class TestDetectOpenCode:
@@ -22,69 +18,71 @@ class TestDetectOpenCode:
 
 
 class TestConfigureClaudeCode:
-    def test_sets_api_provider_and_url(self, tmp_path: Path) -> None:
+    def test_sets_base_url_and_model_keeping_other_keys(self, tmp_path: Path) -> None:
         config_path = tmp_path / "settings.json"
-        config_path.write_text(json.dumps({"model": "claude-sonnet-4-20250514"}))
-        _configure_claude_code(config_path, "http://localhost:8000/v1", dry_run=False)
+        config_path.write_text(
+            json.dumps({"theme": "dark", "env": {"FOO": "1"}, "customApiUrl": "old"})
+        )
+        action = _configure_claude_code(config_path, URL, MODEL, dry_run=False)
         content = json.loads(config_path.read_text())
-        assert content["apiProvider"] == "anthropic"
-        assert content["customApiUrl"] == "http://localhost:8000/v1"
+        assert action == "Configured"
+        assert content["theme"] == "dark"
+        assert content["env"] == {
+            "FOO": "1",
+            "ANTHROPIC_BASE_URL": "http://localhost:8000",
+            "ANTHROPIC_MODEL": MODEL,
+        }
+        assert "customApiUrl" not in content
+
+    def test_keeps_backup(self, tmp_path: Path) -> None:
+        config_path = tmp_path / "settings.json"
+        original = json.dumps({"theme": "dark"})
+        config_path.write_text(original)
+        _configure_claude_code(config_path, URL, MODEL, dry_run=False)
+        assert (tmp_path / "settings.json.bak").read_text() == original
 
     def test_dry_run_does_not_write(self, tmp_path: Path) -> None:
         config_path = tmp_path / "settings.json"
         original = json.dumps({"model": "claude-sonnet-4-20250514"})
         config_path.write_text(original)
-        _configure_claude_code(config_path, "http://localhost:8000/v1", dry_run=True)
+        action = _configure_claude_code(config_path, URL, MODEL, dry_run=True)
+        assert action == "Would configure"
         assert config_path.read_text() == original
 
-    def test_creates_content_if_file_missing(self, tmp_path: Path) -> None:
-        config_path = tmp_path / "nonexistent.json"
-        _configure_claude_code(config_path, "http://localhost:8000/v1", dry_run=False)
-        content = json.loads(config_path.read_text())
-        assert content["apiProvider"] == "anthropic"
-
-    def test_handles_invalid_json(self, tmp_path: Path) -> None:
-        config_path = tmp_path / "bad.json"
-        config_path.write_text("not json")
-        _configure_claude_code(config_path, "http://localhost:8000/v1", dry_run=False)
-        content = json.loads(config_path.read_text())
-        assert content["apiProvider"] == "anthropic"
+    def test_unparseable_file_is_left_alone(self, tmp_path: Path) -> None:
+        # Regression: this used to be replaced with {} + two keys, wiping
+        # every user setting.
+        config_path = tmp_path / "settings.json"
+        original = '{"theme": "dark",}'
+        config_path.write_text(original)
+        action = _configure_claude_code(config_path, URL, MODEL, dry_run=False)
+        assert action.startswith("Skipped")
+        assert config_path.read_text() == original
 
 
 class TestConfigureOpenCode:
-    def test_sets_model_endpoint(self, tmp_path: Path) -> None:
+    def test_adds_provider_and_model(self, tmp_path: Path) -> None:
         config_path = tmp_path / "opencode.json"
-        config_path.write_text(json.dumps({}))
-        _configure_opencode(config_path, "http://localhost:8000/v1", dry_run=False)
+        config_path.write_text(json.dumps({"theme": "x"}))
+        _configure_opencode(config_path, URL + "/", MODEL, dry_run=False)
         content = json.loads(config_path.read_text())
-        assert content["model"] == "http://localhost:8000/v1/chat/completions"
+        assert content["theme"] == "x"
+        assert content["model"] == f"relaylm/{MODEL}"
+        provider = content["provider"]["relaylm"]
+        assert provider["options"]["baseURL"] == URL
+        assert MODEL in provider["models"]
 
-    def test_dry_run_does_not_write(self, tmp_path: Path) -> None:
+    def test_unparseable_file_is_left_alone(self, tmp_path: Path) -> None:
         config_path = tmp_path / "opencode.json"
-        original = json.dumps({"model": "old-model"})
+        original = '{ // jsonc comment\n "model": "x" }'
         config_path.write_text(original)
-        _configure_opencode(config_path, "http://localhost:8000/v1", dry_run=True)
+        action = _configure_opencode(config_path, URL, MODEL, dry_run=False)
+        assert action.startswith("Skipped")
         assert config_path.read_text() == original
-
-    def test_handles_invalid_json(self, tmp_path: Path) -> None:
-        config_path = tmp_path / "bad.json"
-        config_path.write_text("not json")
-        _configure_opencode(config_path, "http://localhost:8000/v1", dry_run=False)
-        content = json.loads(config_path.read_text())
-        assert "chat/completions" in content["model"]
-
-    def test_strips_trailing_slash(self, tmp_path: Path) -> None:
-        config_path = tmp_path / "opencode.json"
-        config_path.write_text(json.dumps({}))
-        _configure_opencode(config_path, "http://localhost:8000/v1/", dry_run=False)
-        content = json.loads(config_path.read_text())
-        assert "//v1/chat" not in content["model"]
 
 
 class TestDetectAndConfigureAgents:
     def test_returns_results_when_no_agents_found(self) -> None:
-        results = detect_and_configure_agents("http://localhost:8000/v1", dry_run=True)
-        assert len(results) >= 2
-        agent_names = [r["agent"] for r in results]
-        assert "claude-code" in agent_names
-        assert "opencode" in agent_names
+        results = detect_and_configure_agents(URL, MODEL, dry_run=True)
+        assert [r["agent"] for r in results] == ["claude-code", "opencode"]
+        assert all(r["action"] == "Not found" for r in results)

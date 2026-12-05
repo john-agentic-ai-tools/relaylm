@@ -15,35 +15,12 @@ app = typer.Typer(
 
 _PROGRESS_THROTTLE_SECONDS = 5.0
 _WAIT_LOG_MAX_CHARS = 90
-_last_progress_emit = 0.0
 
 
-def _print_pull_progress(done: int, total: int, elapsed: float) -> None:
-    global _last_progress_emit
-    mins, secs = divmod(int(elapsed), 60)
-    total_str = str(total) if total else "?"
-    msg = f"  Pulling layers: {done}/{total_str} (elapsed {mins}m{secs:02d}s)"
-    if sys.stdout.isatty():
-        typer.echo(f"\r{msg}", nl=False)
-        return
-    if elapsed - _last_progress_emit >= _PROGRESS_THROTTLE_SECONDS:
-        typer.echo(msg)
-        _last_progress_emit = elapsed
-
-
-def _print_wait_progress(elapsed: float, last_log: str | None) -> None:
-    global _last_progress_emit
-    mins, secs = divmod(int(elapsed), 60)
-    snippet = (last_log or "starting up...").strip()
-    if len(snippet) > _WAIT_LOG_MAX_CHARS:
-        snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
-    msg = f"  Waiting for vLLM ({mins}m{secs:02d}s) | {snippet}"
-    if sys.stdout.isatty():
-        typer.echo(f"\r\033[K{msg}", nl=False)
-        return
-    if elapsed - _last_progress_emit >= _PROGRESS_THROTTLE_SECONDS:
-        typer.echo(msg)
-        _last_progress_emit = elapsed
+def _print_agent_results(results: list[dict[str, Any]]) -> None:
+    for r in results:
+        where = f" ({r['config_path']})" if r["config_path"] else ""
+        typer.echo(f"  {r['agent']}: {r['action']}{where}")
 
 
 providers_app = typer.Typer(help="Manage external AI providers")
@@ -55,7 +32,7 @@ app.add_typer(config_app, name="config")
 @app.command()
 def setup(
     models: str | None = typer.Option(
-        None, "--models", help="Comma-separated model list (overrides auto-detection)"
+        None, "--models", help="Model to serve (overrides auto-detection)"
     ),
     yes: bool = typer.Option(
         False,
@@ -92,6 +69,7 @@ def setup(
     from relaylm.models.selector import (
         resolve_specs,
         select_model,
+        spec_to_config_entry,
         validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
@@ -109,11 +87,38 @@ def setup(
             "`nvidia-smi` works inside this distro."
         )
 
+    rt = runtime or detect_runtime()
+    if rt is None:
+        wsl_hint = (
+            " On WSL2: enable Docker Desktop's WSL integration for this distro, "
+            "or run `sudo apt install podman` inside the distro."
+            if on_wsl2
+            else ""
+        )
+        typer.echo(
+            "No container runtime found. Install Podman: "
+            "https://podman.io/docs/installation" + wsl_hint,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo(f"Using container runtime: {rt}")
+
+    from relaylm.container.vllm import VLLM_IMAGE, VLLMManager, VLLMOverrides
+
+    manager = VLLMManager(runtime=rt, port=port)
+
     if models:
         model_list = [m.strip() for m in models.split(",")]
         invalid = validate_models(model_list)
         if invalid:
             typer.echo(f"Error: Invalid model names: {invalid}", err=True)
+            raise typer.Exit(code=2)
+        if len(model_list) > 1:
+            typer.echo(
+                "Error: vLLM serves one model per process; pass a single model "
+                "to --models.",
+                err=True,
+            )
             raise typer.Exit(code=2)
         selected_specs = resolve_specs(model_list)
         for name, spec in zip(model_list, selected_specs):
@@ -125,25 +130,28 @@ def setup(
                     f"--gpu-memory-util to tune if needed."
                 )
     else:
-        chosen = select_model(hardware)
-        if chosen is None:
-            free_gb = hardware.max_gpu_vram_free_gb
-            total_gb = hardware.max_gpu_vram_gb
-            typer.echo(
-                f"No local model fits your available VRAM "
-                f"({free_gb:.1f} GB free of {total_gb:.1f} GB total).\n"
-                "Configure a cloud provider to use cloud inference instead:\n"
-                "  relaylm providers add anthropic --key sk-ant-...\n"
-                "  relaylm providers add openai    --key sk-...",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        selected_specs = [chosen]
-    # Mirror in config-entry shape for save_config below.
-    selected_models: list[dict[str, Any]] = [
-        {"name": s.name, "source": "huggingface", "gpu_index": None, "args": {}}
-        for s in selected_specs
-    ]
+        saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
+        running = any(c.status == "running" for c in manager.find_existing())
+        if saved and running:
+            # Our own container holds most of the VRAM right now, so a fresh
+            # selection would see no room. Keep the model it is serving.
+            typer.echo("vLLM is already running; keeping the configured model.")
+            selected_specs = resolve_specs(saved[:1])
+        else:
+            chosen = select_model(hardware)
+            if chosen is None:
+                free_gb = hardware.primary_gpu_vram_free_gb
+                total_gb = hardware.primary_gpu_vram_gb
+                typer.echo(
+                    f"No local model fits your available VRAM "
+                    f"({free_gb:.1f} GB free of {total_gb:.1f} GB total).\n"
+                    "Configure a cloud provider to use cloud inference instead:\n"
+                    "  relaylm providers add anthropic --key sk-ant-...\n"
+                    "  relaylm providers add openai    --key sk-...",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            selected_specs = [chosen]
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
@@ -152,39 +160,20 @@ def setup(
         f"{primary.dtype})"
     )
 
-    rt = runtime or detect_runtime()
-    if rt is None:
-        wsl_hint = (
-            " On WSL2: enable Docker Desktop's WSL integration for this distro, "
-            "or run `sudo apt install podman` inside the distro."
-            if on_wsl2
-            else ""
-        )
-        if yes:
-            typer.echo(
-                "No container runtime found. Install Podman: "
-                "https://podman.io/docs/installation" + wsl_hint
-            )
-            raise typer.Exit(code=1)
-        typer.echo("No container runtime detected." + wsl_hint)
-        if typer.confirm("Install Podman now?"):
-            typer.echo("Installing Podman... (platform-specific)")
-        else:
-            raise typer.Exit(code=1)
-
-    typer.echo(f"Using container runtime: {rt}")
-
-    from relaylm.container.vllm import VLLM_IMAGE, VLLMManager, VLLMOverrides
-
-    manager = VLLMManager(runtime=rt)
-    use_gpu = hardware.has_nvidia_gpu or hardware.has_amd_gpu
+    use_gpu = hardware.has_nvidia_gpu
     overrides = VLLMOverrides(
         gpu_memory_utilization=gpu_memory_util,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
     )
-    total_vram_gb = hardware.max_gpu_vram_gb
-    free_vram_gb = hardware.max_gpu_vram_free_gb
+    total_vram_gb = hardware.primary_gpu_vram_gb
+    free_vram_gb = hardware.primary_gpu_vram_free_gb
+
+    def _measure_free_vram() -> float:
+        # Called after old containers are removed, so their VRAM counts as free.
+        nonlocal free_vram_gb
+        free_vram_gb = detect().primary_gpu_vram_free_gb
+        return free_vram_gb
 
     hf_token = os.environ.get("HF_TOKEN")
     if not hf_token and not yes:
@@ -208,25 +197,45 @@ def setup(
     def _confirm(prompt: str) -> bool:
         return typer.confirm(prompt, default=False)
 
-    global _last_progress_emit
+    tty = sys.stdout.isatty()
+    last_emit = float("-inf")
+    pull_announced = False
+
+    def _emit(msg: str, elapsed: float) -> None:
+        nonlocal last_emit
+        if tty:
+            typer.echo(f"\r\033[K{msg}", nl=False)
+        elif elapsed - last_emit >= _PROGRESS_THROTTLE_SECONDS:
+            typer.echo(msg)
+            last_emit = elapsed
 
     def _pull_progress(done: int, total: int, elapsed: float) -> None:
-        # The first time we get a progress callback, announce the pull.
-        global _last_progress_emit
-        if _last_progress_emit == 0.0 and elapsed < 1.0:
+        nonlocal pull_announced
+        if not pull_announced:
+            pull_announced = True
             typer.echo(
                 f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
                 "First pull can take 10-30 minutes depending on your connection."
             )
-        _print_pull_progress(done, total, elapsed)
+        mins, secs = divmod(int(elapsed), 60)
+        _emit(
+            f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
+            elapsed,
+        )
 
-    _last_progress_emit = 0.0
+    def _wait_progress(elapsed: float, last_log: str | None) -> None:
+        mins, secs = divmod(int(elapsed), 60)
+        snippet = (last_log or "starting up...").strip()
+        if len(snippet) > _WAIT_LOG_MAX_CHARS:
+            snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
+        _emit(f"  Waiting for vLLM ({mins}m{secs:02d}s) | {snippet}", elapsed)
+
     try:
         container_id, reused, resolved = manager.reconcile(
             specs=selected_specs,
             gpu=use_gpu,
             total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
+            free_vram_gb=_measure_free_vram,
             overrides=overrides,
             hf_token=hf_token,
             assume_yes=yes,
@@ -234,29 +243,30 @@ def setup(
             on_pull_progress=_pull_progress,
         )
     except RuntimeError as exc:
-        if sys.stdout.isatty():
+        if tty:
             typer.echo("")
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    if sys.stdout.isatty() and _last_progress_emit != 0.0:
+    if tty and pull_announced:
         typer.echo("")
 
-    if total_vram_gb > 0:
+    if resolved is not None:
+        if total_vram_gb > 0:
+            typer.echo(
+                f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
+                f"({int(resolved.util * 100)}% of {total_vram_gb:.1f} GB total, "
+                f"{free_vram_gb:.1f} GB free)"
+            )
+            typer.echo(
+                f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
+                f"overhead {resolved.overhead_gb:.1f} GB + "
+                f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
+            )
         typer.echo(
-            f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
-            f"({int(resolved.util * 100)}% of {total_vram_gb:.1f} GB total, "
-            f"{free_vram_gb:.1f} GB free)"
+            f"Auto-tuned: --max-model-len {resolved.max_model_len} "
+            f"--max-num-seqs {resolved.max_num_seqs} "
+            f"--gpu-memory-utilization {resolved.util:.2f}"
         )
-        typer.echo(
-            f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
-            f"overhead {resolved.overhead_gb:.1f} GB + "
-            f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
-        )
-    typer.echo(
-        f"Auto-tuned: --max-model-len {resolved.max_model_len} "
-        f"--max-num-seqs {resolved.max_num_seqs} "
-        f"--gpu-memory-utilization {resolved.util:.2f}"
-    )
 
     if reused:
         typer.echo(f"Reusing existing vLLM container: {container_id}")
@@ -268,14 +278,14 @@ def setup(
     typer.echo(
         "Waiting for vLLM to load models (this can take 5-15 minutes on first run)..."
     )
-    _last_progress_emit = 0.0
+    last_emit = float("-inf")
     ready_start = time.monotonic()
     ready = manager.wait_until_ready(
         timeout=900.0,
         container_id=container_id,
-        on_tick=_print_wait_progress,
+        on_tick=_wait_progress,
     )
-    if sys.stdout.isatty():
+    if tty:
         typer.echo("")
     if not ready:
         status = container_status(rt, container_id)
@@ -300,15 +310,17 @@ def setup(
 
     from relaylm.agents.detector import detect_and_configure_agents
 
-    detect_and_configure_agents(manager.endpoint_url)
+    typer.echo("Coding agents:")
+    agent_results = detect_and_configure_agents(manager.endpoint_url, primary.name)
+    _print_agent_results(agent_results)
 
     create_backup()
     config = load_config()
     config["version"] = 1
     config["container_runtime"] = rt
-    config["models"] = selected_models
+    config["models"] = [spec_to_config_entry(s) for s in selected_specs]
     config.setdefault("fallback", {"order": ["local"], "timeout_seconds": 30})
-    config.setdefault("router", {"host": "127.0.0.1", "port": port})
+    config["router"] = {"host": "127.0.0.1", "port": port}
     save_config(config)
 
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
@@ -325,11 +337,9 @@ def add(
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation"),
 ) -> None:
     """Configure a new external AI provider."""
-    from relaylm.config.backup import create_backup
-    from relaylm.config.loader import load_config, save_config
-    from relaylm.providers.keychain import store_key
+    from relaylm.providers.manager import SUPPORTED_PROVIDERS, ProviderManager
 
-    if name not in ("anthropic", "openai"):
+    if name not in SUPPORTED_PROVIDERS:
         typer.echo(
             f"Error: provider must be 'anthropic' or 'openai', got '{name}'", err=True
         )
@@ -345,26 +355,7 @@ def add(
         )
         raise typer.Exit(code=2)
 
-    store_key(f"relaylm-{name}", resolved_key)
-    typer.echo(f"API key for {name} stored securely.")
-
-    create_backup()
-    config = load_config()
-    config.setdefault("providers", {})
-    provider_entry = config["providers"].setdefault(name, {})
-    provider_entry["enabled"] = True
-    provider_entry["base_url"] = base_url or (
-        "https://api.anthropic.com/v1"
-        if name == "anthropic"
-        else "https://api.openai.com/v1"
-    )
-    provider_entry["keychain_service"] = f"relaylm-{name}"
-    fallback = config.setdefault(
-        "fallback", {"order": ["local"], "timeout_seconds": 30}
-    )
-    if name not in fallback.get("order", []):
-        fallback.setdefault("order", ["local"]).append(name)
-    save_config(config)
+    ProviderManager().add_provider(name, resolved_key, base_url)
     typer.echo(f"Provider '{name}' configured.")
 
 
@@ -439,13 +430,21 @@ def agents(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Show what would be changed without writing"
     ),
-    yes: bool = typer.Option(False, "--yes", help="Apply changes without confirmation"),
 ) -> None:
     """Detect and configure coding agents."""
     from relaylm.agents.detector import detect_and_configure_agents
+    from relaylm.config.loader import load_config
 
-    endpoint = "http://127.0.0.1:8000/v1"
-    detect_and_configure_agents(endpoint, dry_run=dry_run)
+    config = load_config()
+    configured = config.get("models") or []
+    if not configured:
+        typer.echo("No model configured. Run 'relaylm setup' first.", err=True)
+        raise typer.Exit(code=1)
+    port = config.get("router", {}).get("port", 8000)
+    endpoint = f"http://127.0.0.1:{port}/v1"
+    _print_agent_results(
+        detect_and_configure_agents(endpoint, configured[0]["name"], dry_run=dry_run)
+    )
 
 
 if __name__ == "__main__":

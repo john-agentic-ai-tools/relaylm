@@ -119,6 +119,22 @@ class TestRunContainer:
         assert "--device" in cmd
         assert "nvidia.com/gpu=all" in cmd
 
+    def test_port_bound_to_loopback_only(self) -> None:
+        completed = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch("subprocess.run", return_value=completed) as run:
+            runtime.run_container("docker", "img", ports={8000: 8000})
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index("-p") + 1] == "127.0.0.1:8000:8000"
+
+    def test_env_values_not_on_command_line(self) -> None:
+        completed = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch("subprocess.run", return_value=completed) as run:
+            runtime.run_container("docker", "img", env={"HF_TOKEN": "hf_secret"})
+        cmd = run.call_args.args[0]
+        assert "hf_secret" not in " ".join(cmd)
+        assert cmd[cmd.index("-e") + 1] == "HF_TOKEN"
+        assert run.call_args.kwargs["env"]["HF_TOKEN"] == "hf_secret"
+
     def test_extra_args_go_after_image_name(self) -> None:
         # Regression: extra_args are CMD args for the container, not docker
         # flags. They MUST come after the image name; otherwise docker rejects

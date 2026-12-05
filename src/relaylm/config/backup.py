@@ -4,6 +4,7 @@ from pathlib import Path
 from relaylm.config.loader import CONFIG_DIR, CONFIG_PATH
 
 BACKUP_DIR = CONFIG_DIR / "backups"
+KEEP_BACKUPS = 10
 
 
 def create_backup() -> Path | None:
@@ -14,6 +15,9 @@ def create_backup() -> Path | None:
     backup_path = BACKUP_DIR / f"config-{timestamp}.yml"
     content = CONFIG_PATH.read_bytes()
     backup_path.write_bytes(content)
+    # Timestamped names sort by age; drop all but the newest few.
+    for old in sorted(BACKUP_DIR.glob("config-*.yml"))[:-KEEP_BACKUPS]:
+        old.unlink()
     return backup_path
 
 

@@ -28,7 +28,6 @@ class HardwareProfile:
         has_nvidia_gpu: bool = False,
         gpu_vram_gb: list[float] | None = None,
         gpu_vram_free_gb: list[float] | None = None,
-        has_amd_gpu: bool = False,
     ):
         self.ram_gb = ram_gb
         self.cpu_cores = cpu_cores
@@ -38,26 +37,22 @@ class HardwareProfile:
         self.gpu_vram_free_gb = (
             gpu_vram_free_gb if gpu_vram_free_gb is not None else list(self.gpu_vram_gb)
         )
-        self.has_amd_gpu = has_amd_gpu
+
+    # vLLM runs on GPU 0 (nvidia-smi order, see CUDA_DEVICE_ORDER in vllm.py),
+    # so size for that card, not the biggest one.
+    @property
+    def primary_gpu_vram_gb(self) -> float:
+        return self.gpu_vram_gb[0] if self.gpu_vram_gb else 0.0
 
     @property
-    def total_gpu_vram_gb(self) -> float:
-        return sum(self.gpu_vram_gb)
-
-    @property
-    def max_gpu_vram_gb(self) -> float:
-        return max(self.gpu_vram_gb) if self.gpu_vram_gb else 0.0
-
-    @property
-    def max_gpu_vram_free_gb(self) -> float:
-        return max(self.gpu_vram_free_gb) if self.gpu_vram_free_gb else 0.0
+    def primary_gpu_vram_free_gb(self) -> float:
+        return self.gpu_vram_free_gb[0] if self.gpu_vram_free_gb else 0.0
 
     def __repr__(self) -> str:
         return (
             f"HardwareProfile(ram={self.ram_gb}GB, cpu={self.cpu_cores} cores, "
             f"nvidia={self.has_nvidia_gpu}, "
-            f"vram_total={self.gpu_vram_gb}, vram_free={self.gpu_vram_free_gb}, "
-            f"amd={self.has_amd_gpu})"
+            f"vram_total={self.gpu_vram_gb}, vram_free={self.gpu_vram_free_gb})"
         )
 
 
@@ -119,27 +114,14 @@ def _detect_nvidia_gpu() -> tuple[bool, list[float], list[float]]:
     return (False, [], [])
 
 
-def _detect_amd_gpu() -> bool:
-    try:
-        result = subprocess.run(
-            ["rocm-smi"], capture_output=True, text=True, timeout=10
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    return False
-
-
 def detect() -> HardwareProfile:
     ram_gb = _read_meminfo()
     cpu_cores = _read_cpu_cores()
     has_nvidia, vram_total, vram_free = _detect_nvidia_gpu()
-    has_amd = _detect_amd_gpu() if not has_nvidia else False
     return HardwareProfile(
         ram_gb=ram_gb,
         cpu_cores=cpu_cores,
         has_nvidia_gpu=has_nvidia,
         gpu_vram_gb=vram_total,
         gpu_vram_free_gb=vram_free,
-        has_amd_gpu=has_amd,
     )

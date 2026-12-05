@@ -12,7 +12,6 @@ class TestHardwareProfile:
         assert hp.cpu_cores == 8
         assert hp.has_nvidia_gpu is False
         assert hp.gpu_vram_gb == []
-        assert hp.has_amd_gpu is False
 
     def test_gpu_profile(self) -> None:
         hp = HardwareProfile(
@@ -20,14 +19,6 @@ class TestHardwareProfile:
         )
         assert hp.has_nvidia_gpu is True
         assert hp.gpu_vram_gb == [8.0, 8.0]
-        assert hp.total_gpu_vram_gb == 16.0
-
-    def test_amd_profile(self) -> None:
-        hp = HardwareProfile(
-            ram_gb=16.0, cpu_cores=8, has_amd_gpu=True, gpu_vram_gb=[16.0]
-        )
-        assert hp.has_amd_gpu is True
-        assert hp.total_gpu_vram_gb == 16.0
 
     def test_repr(self) -> None:
         hp = HardwareProfile(ram_gb=8.0, cpu_cores=4)
@@ -136,15 +127,16 @@ class TestHardwareProfileVram:
             ram_gb=16.0, cpu_cores=8, has_nvidia_gpu=True, gpu_vram_gb=[8.0]
         )
         # gpu_vram_free_gb defaulted from total.
-        assert hp.max_gpu_vram_free_gb == 8.0
+        assert hp.primary_gpu_vram_free_gb == 8.0
 
-    def test_max_helpers_when_both_set(self) -> None:
+    def test_sizes_for_gpu0_not_biggest(self) -> None:
+        # vLLM runs on GPU 0; sizing for the bigger GPU 1 would OOM.
         hp = detector.HardwareProfile(
             ram_gb=16.0,
             cpu_cores=8,
             has_nvidia_gpu=True,
-            gpu_vram_gb=[24.0, 12.0],
-            gpu_vram_free_gb=[20.0, 10.0],
+            gpu_vram_gb=[8.0, 24.0],
+            gpu_vram_free_gb=[7.0, 20.0],
         )
-        assert hp.max_gpu_vram_gb == 24.0
-        assert hp.max_gpu_vram_free_gb == 20.0
+        assert hp.primary_gpu_vram_gb == 8.0
+        assert hp.primary_gpu_vram_free_gb == 7.0
