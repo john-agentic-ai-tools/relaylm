@@ -518,7 +518,6 @@ nvidia-smi
 
 If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
 
-
 ### API Key Errors
 
 **Error**: Authentication errors when using provider fallback.
