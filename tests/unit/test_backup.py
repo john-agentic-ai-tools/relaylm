@@ -4,7 +4,12 @@ import pytest
 
 from relaylm.config import backup as backup_mod
 from relaylm.config import loader as loader_mod
-from relaylm.config.backup import create_backup, list_backups, restore_backup
+from relaylm.config.backup import (
+    KEEP_BACKUPS,
+    create_backup,
+    list_backups,
+    restore_backup,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +77,16 @@ class TestListBackups:
         assert "timestamp" in backups[0]
         assert "path" in backups[0]
 
+    def test_keeps_only_newest_backups(self) -> None:
+        backup_dir = backup_mod.BACKUP_DIR
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(15):
+            (backup_dir / f"config-20000101T0000{i:02d}.yml").write_text("x")
+        _write_config()
+        newest = create_backup()
+        kept = sorted(backup_dir.glob("config-*.yml"))
+        assert len(kept) == KEEP_BACKUPS
+        assert newest in kept
 
 class TestRestoreBackup:
     def test_returns_none_for_missing(self) -> None:

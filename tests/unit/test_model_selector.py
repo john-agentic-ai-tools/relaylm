@@ -34,6 +34,15 @@ class TestSelectModel:
         # 14B and 7B don't fit in 6.7 * 0.9 = 6 GB budget.
         assert chosen.params_b < 5.0
 
+    def test_skips_unavailable_models(self) -> None:
+        hp = _hardware(free_vram=22.0, total_vram=24.0, ram=64.0)
+        best = select_model(hp)
+        assert best is not None
+        fallback = select_model(hp, is_available=lambda s: s.name != best.name)
+        assert fallback is not None
+        assert fallback.name != best.name
+        assert fallback.params_b <= best.params_b
+
     def test_returns_none_when_no_gpu(self) -> None:
         hp = HardwareProfile(ram_gb=16.0, cpu_cores=8)
         assert select_model(hp) is None

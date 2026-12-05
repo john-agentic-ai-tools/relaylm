@@ -36,12 +36,10 @@ jobs:
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
           enable-cache: true
-      - name: Create virtual environment
-        run: uv venv --python ${{ env.PYTHON_VERSION }}
-      - name: Install semgrep
-        run: uv pip install semgrep
+      # uvx runs semgrep in its own isolated env. `uv run` would first sync
+      # the project venv to uv.lock and downgrade semgrep's dependencies.
       - name: Run semgrep scan
-        run: uv run semgrep --config=.semgrep/semgrep.yml src/
+        run: uvx --python ${{ env.PYTHON_VERSION }} semgrep --config=.semgrep/semgrep.yml src/
 
   deps:
     name: "Gate: Dependencies"

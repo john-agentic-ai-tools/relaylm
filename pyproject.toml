@@ -27,14 +27,13 @@ dependencies = [
     "typer>=0.12",
     "pyyaml>=6.0",
     "keyring>=25.0",
-    "huggingface-hub>=0.24",
     "pydantic>=2.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/anomalyco/relaylm"
-Repository = "https://github.com/anomalyco/relaylm"
-Issues = "https://github.com/anomalyco/relaylm/issues"
+Homepage = "https://github.com/john-agentic-ai-tools/relaylm"
+Repository = "https://github.com/john-agentic-ai-tools/relaylm"
+Issues = "https://github.com/john-agentic-ai-tools/relaylm/issues"
 
 [project.scripts]
 relaylm = "relaylm.cli.app:app"

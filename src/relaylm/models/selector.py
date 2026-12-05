@@ -4,6 +4,7 @@ Picks the largest registry entry that fits in the detected free VRAM at
 a usable minimum context, leaving a safety margin for measurement drift.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 from relaylm.hardware.detector import HardwareProfile
@@ -20,9 +21,14 @@ def select_model(
     *,
     min_context: int = MIN_CONTEXT_TOKENS,
     safety_margin: float = SAFETY_MARGIN,
+    is_available: Callable[[ModelSpec], bool] = lambda _spec: True,
 ) -> ModelSpec | None:
-    """Return the largest registry model that fits the hardware, or None."""
-    free_vram_gb = hardware.max_gpu_vram_free_gb
+    """Return the largest available registry model that fits, or None.
+
+    `is_available` is only asked about models that fit, so the (network)
+    access check runs for as few models as possible.
+    """
+    free_vram_gb = hardware.primary_gpu_vram_free_gb
     if free_vram_gb <= 0:
         return None
 
@@ -31,7 +37,7 @@ def select_model(
     for spec in candidates:
         if spec.min_ram_gb > hardware.ram_gb:
             continue
-        if spec.min_runtime_gb(min_context) <= budget_gb:
+        if spec.min_runtime_gb(min_context) <= budget_gb and is_available(spec):
             return spec
     return None
 

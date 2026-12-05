@@ -30,7 +30,7 @@ GPU acceleration is recommended:
 
 - **NVIDIA**: Any CUDA-compatible GPU with 4 GB+ VRAM. More VRAM means
   RelayLM can pick a larger model automatically.
-- **AMD**: ROCm-compatible GPU.
+- **AMD**: not supported yet. RelayLM runs the CUDA vLLM image only.
 
 You do not need to pre-classify your hardware. At setup time RelayLM
 measures **free** GPU memory (not just total), looks up architectural
@@ -48,9 +48,6 @@ nproc
 
 # Check NVIDIA GPU total and free memory
 nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits
-
-# Check AMD GPU
-rocm-smi
 ```
 
 On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
@@ -75,7 +72,7 @@ uv tool install relaylm
 ### From source
 
 ```bash
-pip install git+https://github.com/anomalyco/relaylm.git
+pip install git+https://github.com/john-agentic-ai-tools/relaylm.git
 ```
 
 ### Verify installation
@@ -211,7 +208,7 @@ relaylm setup [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--models TEXT` | Comma-separated model list (overrides auto-detection) |
+| `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
 | `--runtime TEXT` | Force container runtime: `podman` or `docker` |
 | `--port INTEGER` | Router port (default: 8000) |
@@ -226,7 +223,7 @@ defaults are auto-computed from your hardware and the selected model.
 #### Override Model Selection
 
 ```bash
-relaylm setup --models "Qwen/Qwen3-0.6B,mistralai/Mistral-7B-Instruct-v0.3"
+relaylm setup --models "mistralai/Mistral-7B-Instruct-v0.3"
 ```
 
 #### Force a Specific Runtime
@@ -341,6 +338,10 @@ and access to gated models (e.g. some Llama and Mistral releases).
 **Gated models**: for models behind a license agreement (e.g.
 `meta-llama/...`), visit the model's page on Hugging Face and accept the
 license while signed in. The token alone is not enough.
+Before starting vLLM, `relaylm setup` checks that your token can download
+the model. Auto-selection skips gated models you can't access and picks the
+next one that fits. An explicit `--models` choice stops with the steps to
+get access.
 
 **Security**: tokens grant read access to your Hugging Face account; treat
 them like passwords. The token is exposed in the container's environment
@@ -425,8 +426,8 @@ If no supported agents are detected, the command lists Claude Code and OpenCode 
 
 After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:8000/v1`):
 
-- **Claude Code** — set `customApiUrl` in `~/.claude/settings.json` to the router URL.
-- **OpenCode** — set the model endpoint in `~/.config/opencode/opencode.json` to `<router-url>/chat/completions`.
+- **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:8000`) and `env.ANTHROPIC_MODEL` to the served model id.
+- **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
 
 ### Dry run
 
@@ -519,13 +520,6 @@ nvidia-smi
 ```
 
 If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
-
-**AMD**:
-
-```bash
-# Verify ROCm is installed
-rocm-smi
-```
 
 ### API Key Errors
 

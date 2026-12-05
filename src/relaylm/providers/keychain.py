@@ -27,8 +27,11 @@ def store_key(service: str, key: str) -> None:
             pass
     _ensure_fallback_dir()
     key_path = KEYCHAIN_FALLBACK_DIR / service
-    key_path.write_text(key)
-    os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)
+    # Create owner-only from the start (no world-readable window).
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key)
+    os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)  # file may predate this code
     print(
         f"Warning: API key stored in plaintext at {key_path}. "
         f"Install 'keyring' for secure system keychain storage.",
