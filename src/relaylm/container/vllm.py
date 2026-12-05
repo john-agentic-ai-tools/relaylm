@@ -20,7 +20,7 @@ from relaylm.container.runtime import (
     tail_logs,
 )
 from relaylm.models.access import gated_help
-from relaylm.models.registry import ModelSpec
+from relaylm.models.registry import ModelSpec, tool_parser
 
 WaitTick = Callable[[float, str | None], None]
 ConfirmFn = Callable[[str], bool]
@@ -40,23 +40,16 @@ CONFIG_LABEL = "relaylm.config"
 _UTIL_MIN = 0.05
 _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
-_MAX_MODEL_LEN_CAP = 8192  # hard ceiling so we don't reserve absurd KV space
+_MAX_MODEL_LEN_CAP = 32768  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
 
-# Coding agents always send tool definitions; vLLM rejects them unless a
-# tool-call parser for the model family is enabled. Gemma 3 has none in vLLM.
-_TOOL_PARSERS = (
-    ("Qwen/Qwen3", "hermes"),
-    ("meta-llama/Llama-3", "llama3_json"),
-    ("mistralai/", "mistral"),
-)
-
-
 def _tool_args(model_name: str) -> list[str]:
-    for prefix, parser in _TOOL_PARSERS:
-        if model_name.startswith(prefix):
-            return ["--enable-auto-tool-choice", "--tool-call-parser", parser]
-    return []
+    # Coding agents always send tool definitions; vLLM rejects them unless a
+    # tool-call parser for the model family is enabled.
+    parser = tool_parser(model_name)
+    if parser is None:
+        return []
+    return ["--enable-auto-tool-choice", "--tool-call-parser", parser]
 
 
 @dataclass
@@ -116,7 +109,7 @@ def build_vllm_args(
     if overrides.max_model_len is not None:
         max_model_len = int(overrides.max_model_len)
     elif primary.kv_bytes_per_token > 0 and kv_budget_gb > 0:
-        auto_len = int(kv_budget_gb * 1e9 / primary.kv_bytes_per_token)
+        auto_len = int(kv_budget_gb * 1024**3 / primary.kv_bytes_per_token)
         max_model_len = min(auto_len, _MAX_MODEL_LEN_CAP)
         # Floor to a sensible minimum so we either succeed or fall back early.
         max_model_len = max(512, max_model_len)

@@ -297,7 +297,7 @@ def setup(
         if total_vram_gb > 0:
             typer.echo(
                 f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
-                f"({int(resolved.util * 100)}% of {total_vram_gb:.1f} GB total, "
+                f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
                 f"{free_vram_gb:.1f} GB free)"
             )
             typer.echo(
