@@ -454,7 +454,7 @@ it. Give it to your agent as its API key.
 
 ## Agent Configuration
 
-RelayLM detects supported coding agents on your machine and records them in its own config so the router can route requests to or from them. It does **not** modify the agents' own config files — you wire each agent at the local router endpoint yourself.
+RelayLM detects supported coding agents, records them in its own config and, when the LiteLLM router is set up, points them at it. `relaylm setup` runs this for you at the end.
 
 ### Autoconfig
 
@@ -464,6 +464,11 @@ relaylm autoconfig
 
 This scans for Claude Code (`~/.claude/settings.json` or `claude` on PATH) and OpenCode (`~/.config/opencode/opencode.json` or `opencode.jsonc`, or `opencode` on PATH), creates a timestamped backup of `~/.config/relaylm/config.yml`, and writes an `agents.<name>` entry for each detected agent. The summary shows what was detected, what was written, and where the backup lives.
 
+With the LiteLLM router configured, autoconfig also writes the agents' own config files. It backs up each file to `~/.config/relaylm/backups/` before changing it and keeps every other setting:
+
+- **OpenCode** (automatic): adds a `relaylm` provider with model `relaylm-auto` to `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `%USERPROFILE%\.config\opencode\` on Windows). Your default model is unchanged. Add `--set-default` to make it `relaylm/relaylm-auto`. If the file contains comments, RelayLM leaves it alone and prints the block to paste, because rewriting would delete the comments.
+- **Claude Code** (opt-in): `relaylm autoconfig --claude-code` sets the router's `env` keys in `~/.claude/settings.json`. After that, every Claude Code session goes through the router, so Claude Code stops working while the router is down. `relaylm setup --router none` removes these keys again.
+
 If no supported agents are detected, the command lists Claude Code and OpenCode as the currently supported tools and exits without changing anything.
 
 ### Pointing your agent at the local router
@@ -471,7 +476,7 @@ If no supported agents are detected, the command lists Claude Code and OpenCode 
 Step-by-step guides: [OpenCode](setup-opencode.md) and
 [Claude Code with Anthropic](setup-claude-code.md).
 
-After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:4000/v1`, or `http://127.0.0.1:8000/v1` with `--router none`). Use model `relaylm-auto` with the router, or the served model id without it:
+To wire an agent by hand instead, point it at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:4000/v1`, or `http://127.0.0.1:8000/v1` with `--router none`). Use model `relaylm-auto` with the router, or the served model id without it:
 
 - **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:4000`), `env.ANTHROPIC_AUTH_TOKEN` to the router API key printed by `relaylm setup`, and `env.ANTHROPIC_MODEL` to `relaylm-auto`.
 - **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL and `options.apiKey` set to the router API key, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
@@ -490,7 +495,7 @@ Reports what would change without writing.
 relaylm autoconfig revert
 ```
 
-Restores `~/.config/relaylm/config.yml` from the most recent autoconfig backup.
+Restores `~/.config/relaylm/config.yml` from the most recent autoconfig backup, and restores the agent config files autoconfig wrote from their backups.
 
 ---
 

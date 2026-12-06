@@ -1,6 +1,6 @@
 """End-to-end: real OpenCode -> real LiteLLM router -> fake backends.
 
-Checks that the provider config from docs/guide.md works with the installed
+Checks that the OpenCode config autoconfig writes works with the installed
 OpenCode, and that the router sends simple prompts to the local model and
 complex ones to the cloud provider. Both upstreams are one stub container
 (tests/e2e/stub_backend.py) whose reply names the backend it was reached as,
@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from relaylm.agents import opencode as opencode_cfg
 from relaylm.config.loader import load_config, save_config
 from relaylm.container.runtime import ensure_network
 from relaylm.providers.manager import ProviderManager
@@ -109,23 +110,15 @@ def router_key() -> Iterator[str]:
 
 
 def _opencode(prompt: str, key: str, workdir: Path) -> str:
-    # Same provider shape docs/guide.md tells users to write.
-    config = {
-        "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            "relaylm": {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "RelayLM",
-                "options": {
-                    "baseURL": f"http://127.0.0.1:{PORT}/v1",
-                    "apiKey": key,
-                },
-                "models": {litellm.AUTO_MODEL: {"name": "RelayLM auto"}},
-            }
-        },
-    }
-    config_path = workdir / "opencode.json"
-    config_path.write_text(json.dumps(config))
+    # The config `relaylm setup` writes, in a scratch XDG_CONFIG_HOME.
+    xdg = workdir / "xdg"
+    mp = pytest.MonkeyPatch()
+    mp.setenv("XDG_CONFIG_HOME", str(xdg))
+    try:
+        written = opencode_cfg.apply(f"http://127.0.0.1:{PORT}/v1", key)
+    finally:
+        mp.undo()
+    assert written.status == "written", written
     opencode = shutil.which("opencode")
     assert opencode is not None
     result = subprocess.run(
@@ -141,7 +134,7 @@ def _opencode(prompt: str, key: str, workdir: Path) -> str:
             prompt,
         ],  # fmt: skip
         cwd=workdir,
-        env={**os.environ, "OPENCODE_CONFIG": str(config_path)},
+        env={**os.environ, "XDG_CONFIG_HOME": str(xdg)},
         capture_output=True,
         text=True,
         encoding="utf-8",

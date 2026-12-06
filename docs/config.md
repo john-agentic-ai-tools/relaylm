@@ -60,6 +60,8 @@ providers:
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
 | `providers.{name}.keychain_service` | string | yes | Keychain service name for API key |
 | `providers.{name}.model` | string | no | Cloud model that complex prompts are routed to |
+| `agents.{name}.config_file` | string | no | Agent config file that autoconfig wrote the router into |
+| `agents.{name}.backup_file` | string | no | Copy of that file from before RelayLM changed it; `autoconfig revert` restores it |
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
 
 ### Routing Keywords

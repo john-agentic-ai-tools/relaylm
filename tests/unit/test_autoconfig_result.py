@@ -62,3 +62,95 @@ class TestRevertResult:
     def test_failure(self):
         result = RevertResult(success=False, message="No backup found")
         assert not result.success
+
+
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from relaylm.agents import detector  # noqa: E402
+from relaylm.config.loader import load_config, save_config  # noqa: E402
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    cfg_dir = tmp_path / ".config" / "relaylm"
+    for mod in ("loader", "backup"):
+        monkeypatch.setattr(f"relaylm.config.{mod}.CONFIG_DIR", cfg_dir)
+        monkeypatch.setattr(f"relaylm.config.{mod}.CONFIG_PATH", cfg_dir / "config.yml")
+    monkeypatch.setattr("relaylm.config.backup.BACKUP_DIR", cfg_dir / "backups")
+    monkeypatch.setattr(
+        detector,
+        "detect_agents",
+        lambda: [CodingAgent(name="opencode", display_name="OpenCode", detected=True)],
+    )
+    monkeypatch.setattr("relaylm.agents.detector._wsl2_windows_home", lambda: None)
+    monkeypatch.setattr("relaylm.router.litellm.master_key", lambda: "sk-k")
+    return tmp_path
+
+
+def _router(port: int = 4001) -> None:
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": port}})
+
+
+def _oc(home):
+    return home / ".config" / "opencode" / "opencode.json"
+
+
+class TestAgentFiles:
+    def test_no_router_writes_no_agent_files(self, env):
+        detector.run_autoconfig()
+        assert not _oc(env).exists()
+
+    def test_router_none_writes_no_agent_files(self, env):
+        save_config({"router": {"type": "none", "port": 8000}})
+        detector.run_autoconfig()
+        assert not _oc(env).exists()
+
+    def test_litellm_router_configures_opencode_with_its_port(self, env):
+        _router(4001)
+        result = detector.run_autoconfig()
+        opts = json.loads(_oc(env).read_text())["provider"]["relaylm"]["options"]
+        assert opts == {"baseURL": "http://127.0.0.1:4001/v1", "apiKey": "sk-k"}
+        assert load_config()["agents"]["opencode"]["config_file"] == str(_oc(env))
+        assert "added provider relaylm" in result.summary
+        assert not (env / ".claude" / "settings.json").exists()
+
+    def test_dry_run_writes_nothing(self, env):
+        _router()
+        result = detector.run_autoconfig(dry_run=True, claude_code=True)
+        assert not _oc(env).exists()
+        assert str(_oc(env)) in result.summary
+        assert "settings.json" in result.summary
+
+    def test_claude_code_only_with_flag(self, env):
+        _router()
+        detector.run_autoconfig(claude_code=True)
+        settings = json.loads((env / ".claude" / "settings.json").read_text())
+        assert settings["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:4001"
+
+    def test_revert_restores_agent_files(self, env):
+        _router()
+        oc = _oc(env)
+        oc.parent.mkdir(parents=True)
+        oc.write_bytes(b'{"model": "a/b"}')
+        cc = env / ".claude" / "settings.json"
+        cc.parent.mkdir()
+        cc.write_bytes(b'{"theme": "dark"}')
+        detector.run_autoconfig(claude_code=True)
+        detector.run_autoconfig(claude_code=True)  # rerun must keep first backup
+        assert oc.read_bytes() != b'{"model": "a/b"}'
+        assert detector.revert_autoconfig().success
+        assert oc.read_bytes() == b'{"model": "a/b"}'
+        assert cc.read_bytes() == b'{"theme": "dark"}'
+
+    def test_revert_removes_keys_from_files_relaylm_created(self, env):
+        _router()
+        detector.run_autoconfig(claude_code=True)
+        detector.revert_autoconfig()
+        assert json.loads(_oc(env).read_text())["provider"] == {}
+        settings = json.loads((env / ".claude" / "settings.json").read_text())
+        assert settings["env"] == {}

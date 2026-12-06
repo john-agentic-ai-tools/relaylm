@@ -86,9 +86,19 @@ a backend, but that backend refused. The message says why.
 
 ## 4. Point Claude Code at the router
 
-Add these to your **user** settings file: `~/.claude/settings.json` on
-Linux and macOS, `%USERPROFILE%\.claude\settings.json` on Windows. Never
-put them in a project's `.claude/settings.json`, which gets committed.
+```bash
+relaylm autoconfig --claude-code
+```
+
+This adds the settings below to your **user** settings file,
+`~/.claude/settings.json` (`%USERPROFILE%\.claude\settings.json` on
+Windows), after backing it up. Your other settings stay as they are. It is
+not done by `relaylm setup`, because while these settings are in place
+every Claude Code session goes through the router.
+
+If your settings file has comments, RelayLM leaves it alone and prints the
+block to add by hand. Never put these settings in a project's
+`.claude/settings.json`, which gets committed.
 
 ```json
 {
@@ -128,7 +138,7 @@ To see which backend answered, watch the router log in a second terminal:
 docker logs -f $(docker ps -q --filter label=relaylm.managed=router)
 ```
 
-To go back to normal Claude Code, remove the `env` entries above.
+To go back to normal Claude Code, run `relaylm autoconfig revert`, or remove the `env` entries above.
 
 ## Change what counts as complex
 

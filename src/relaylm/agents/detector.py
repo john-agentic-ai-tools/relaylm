@@ -6,11 +6,13 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from relaylm.config.backup import create_backup, list_backups, restore_backup
 from relaylm.config.loader import load_config, save_config
 from relaylm.platform import is_wsl2
 from relaylm.schemas.autoconfig import (
+    AgentConfigResult,
     AutoconfigResult,
     CodingAgent,
     ConfigBackup,
@@ -301,15 +303,69 @@ _AGENT_HELP_URLS = {
 }
 
 
-def run_autoconfig(dry_run: bool = False) -> AutoconfigResult:
-    """Detect supported coding agents and record them under ``agents.<name>``
-    in ``~/.config/relaylm/config.yml``. Re-running clobbers any hand-edits to
-    those keys; use ``relaylm autoconfig revert`` to restore the prior config.
+def _agent_config_lines(results: list[AgentConfigResult]) -> str:
+    names = {"opencode": "OpenCode", "claude-code": "Claude Code"}
+    lines = []
+    for r in results:
+        name = names[r.agent]
+        if r.status == "manual":
+            lines.append(
+                f"  {name}: {r.path} has comments, so RelayLM left it alone. "
+                f"Add this to it:\n{r.snippet}"
+            )
+        elif r.status == "unchanged":
+            lines.append(f"  {name}: already configured ({r.path})")
+        elif r.agent == "opencode":
+            lines.append(f"  {name}: added provider relaylm ({r.path})")
+        else:
+            lines.append(f"  {name}: routed through relaylm ({r.path})")
+    return "\n".join(lines)
+
+
+def _configure_agent_files(
+    config: dict[str, Any],
+    detected: list[CodingAgent],
+    claude_code_flag: bool,
+    set_default: bool,
+    dry_run: bool,
+) -> tuple[list[AgentConfigResult], list[str]]:
+    """Write the router into agent config files; return results and, on dry
+    run, the files that would be written instead."""
+    from relaylm.agents import claude_code, opencode
+    from relaylm.router.litellm import master_key
+
+    router = config.get("router", {})
+    if router.get("type") != "litellm":
+        return [], []
+    url = f"http://{router.get('host', '127.0.0.1')}:{router.get('port', 4000)}/v1"
+    want_opencode = any(a.name == "opencode" for a in detected)
+    if dry_run:
+        files = [str(opencode.config_path())] if want_opencode else []
+        if claude_code_flag:
+            files.append(str(claude_code.settings_path()))
+        return [], files
+    key = master_key()
+    results = []
+    if want_opencode:
+        results.append(opencode.apply(url, key, set_default=set_default))
+    if claude_code_flag:
+        results.append(claude_code.apply(url, key))
+    return results, []
+
+
+def run_autoconfig(
+    dry_run: bool = False, claude_code: bool = False, set_default: bool = False
+) -> AutoconfigResult:
+    """Detect supported coding agents, record them under ``agents.<name>`` in
+    ``~/.config/relaylm/config.yml`` and, when the LiteLLM router is set up,
+    add it to OpenCode's config (and Claude Code's with ``claude_code``).
+    Re-running clobbers hand-edits to the ``agents`` keys; use
+    ``relaylm autoconfig revert`` to restore the prior config.
     """
     agents = detect_agents()
     detected = [a for a in agents if a.detected]
 
-    if not detected:
+    if not detected and not claude_code:
         summary = (
             "No supported coding agents detected.\n\n"
             "RelayLM currently supports:\n"
@@ -328,6 +384,10 @@ def run_autoconfig(dry_run: bool = False) -> AutoconfigResult:
 
     backup = None
     backup_path = None
+    config = load_config()
+    agent_results, would_write = _configure_agent_files(
+        config, detected, claude_code, set_default, dry_run
+    )
     if not dry_run:
         backup_path = create_backup()
         if backup_path:
@@ -337,10 +397,21 @@ def run_autoconfig(dry_run: bool = False) -> AutoconfigResult:
                 reason="autoconfig-pre-write",
             )
 
-        config = load_config()
         agents_config = config.setdefault("agents", {})
+        previous = dict(agents_config)
         for change in changes:
             agents_config[change.path.split(".", 1)[1]] = change.value
+        for r in agent_results:
+            if r.status == "manual":
+                continue
+            entry = agents_config.setdefault(r.agent, {})
+            old = previous.get(r.agent, {})
+            entry["config_file"] = str(r.path)
+            # Keep the first backup: it holds the file as it was before RelayLM.
+            if old.get("config_file") == str(r.path) and "backup_file" in old:
+                entry["backup_file"] = old["backup_file"]
+            elif r.backup is not None:
+                entry["backup_file"] = str(r.backup)
         save_config(config)
 
     detected_lines = "\n".join(
@@ -352,6 +423,14 @@ def run_autoconfig(dry_run: bool = False) -> AutoconfigResult:
     change_lines = "\n".join(
         f"  + {c.path} = {c.value}" for c in changes
     )
+    if would_write:
+        change_lines += "\n" + "\n".join(
+            f"  ~ {f} (route through relaylm)" for f in would_write
+        )
+    if agent_results:
+        change_lines += "\n\nAgent config files:\n" + _agent_config_lines(
+            agent_results
+        )
 
     if dry_run:
         header = "Dry run \u2014 no changes applied."
@@ -391,7 +470,26 @@ def run_autoconfig(dry_run: bool = False) -> AutoconfigResult:
     )
 
 
+def _revert_agent_files() -> None:
+    """Restore agent config files RelayLM wrote, before config.yml loses
+    the record of them."""
+    from relaylm.agents import claude_code, opencode
+
+    for name, entry in load_config().get("agents", {}).items():
+        target = entry.get("config_file") if isinstance(entry, dict) else None
+        if not target:
+            continue
+        saved = entry.get("backup_file")
+        if saved and Path(saved).exists():
+            shutil.copy2(saved, target)
+        elif name == "opencode":
+            opencode.remove(Path(target))
+        elif name == "claude-code":
+            claude_code.remove(Path(target))
+
+
 def revert_autoconfig() -> RevertResult:
+    _revert_agent_files()
     backups = list_backups()
     if not backups:
         return RevertResult(

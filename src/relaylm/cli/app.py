@@ -2,6 +2,7 @@ import getpass
 import os
 import sys
 import time
+from pathlib import Path
 
 import typer
 
@@ -412,11 +413,6 @@ def setup(
             raise typer.Exit(code=1)
         endpoint = router_url
 
-    from relaylm.agents.detector import run_autoconfig
-
-    autoconfig_result = run_autoconfig()
-    typer.echo(autoconfig_result.summary)
-
     create_backup()
     config = load_config()
     config["version"] = 1
@@ -431,6 +427,17 @@ def setup(
     }
     save_config(config)
 
+    from relaylm.agents.detector import run_autoconfig
+
+    if router == "none":
+        from relaylm.agents import claude_code
+
+        cc_file = config.get("agents", {}).get("claude-code", {}).get("config_file")
+        if cc_file and claude_code.remove(Path(cc_file)):
+            typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
+    # After the router config is saved, so agent files get the new port.
+    typer.echo(run_autoconfig().summary)
+
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
     typer.echo(f"Setup complete! Router ready at {endpoint}")
     if router != "none":
@@ -440,8 +447,7 @@ def setup(
             f"Use model '{AUTO_MODEL}' for automatic routing ('local' or a "
             "provider name to pin one).\n"
             f"API key for the router: {master_key()}\n"
-            f"Claude Code: ANTHROPIC_BASE_URL={endpoint.removesuffix('/v1')} "
-            f"ANTHROPIC_AUTH_TOKEN=<API key> ANTHROPIC_MODEL={AUTO_MODEL}"
+            "Run `relaylm autoconfig --claude-code` to route Claude Code too."
         )
 
 
@@ -595,23 +601,34 @@ def autoconfig(
         "--non-interactive",
         help="Skip confirmation prompt, apply changes immediately",
     ),
+    claude_code: bool = typer.Option(
+        False,
+        "--claude-code",
+        help="Also route Claude Code through the router (edits its settings.json).",
+    ),
+    set_default: bool = typer.Option(
+        False,
+        "--set-default",
+        help="Make relaylm/relaylm-auto OpenCode's default model.",
+    ),
 ) -> None:
     from relaylm.agents.detector import run_autoconfig
 
     if ctx.invoked_subcommand is not None:
         return
 
+    opts = {"claude_code": claude_code, "set_default": set_default}
     try:
         if dry_run:
-            result = run_autoconfig(dry_run=True)
+            result = run_autoconfig(dry_run=True, **opts)
             typer.echo(result.summary)
             return
 
         if not yes:
-            preview = run_autoconfig(dry_run=True)
+            preview = run_autoconfig(dry_run=True, **opts)
             typer.echo(preview.summary)
 
-            if not any(a.detected for a in preview.agents):
+            if not any(a.detected for a in preview.agents) and not claude_code:
                 return
 
             if not sys.stdin.isatty():
@@ -626,7 +643,7 @@ def autoconfig(
                 typer.echo("Aborted. No changes made.")
                 return
 
-        result = run_autoconfig()
+        result = run_autoconfig(**opts)
         typer.echo(result.summary)
 
     except PermissionError:
@@ -643,7 +660,7 @@ def autoconfig(
 
 @autoconfig_app.command()
 def revert() -> None:
-    """Restore relaylm config from the most recent autoconfig backup."""
+    """Restore relaylm config and agent files from the latest autoconfig backup."""
     from relaylm.agents.detector import revert_autoconfig
 
     result = revert_autoconfig()
