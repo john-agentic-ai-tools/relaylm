@@ -196,9 +196,11 @@ This runs in non-interactive mode and:
 2. Selects models appropriate for your system
 3. Pulls the vLLM Docker image
 4. Starts a vLLM container with the selected models
-5. Saves configuration to `~/.config/relaylm/config.yml`
+5. Starts the prompt router (LiteLLM) in front of vLLM
+6. Saves configuration to `~/.config/relaylm/config.yml`
 
-After completion, your router is available at `http://127.0.0.1:8000/v1`.
+After completion, your router is available at `http://127.0.0.1:4000/v1`
+(or vLLM directly at `http://127.0.0.1:8000/v1` with `--router none`).
 
 ### Setup Options
 
@@ -211,7 +213,9 @@ relaylm setup [OPTIONS]
 | `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
 | `--runtime TEXT` | Force container runtime: `podman` or `docker` |
-| `--port INTEGER` | Router port (default: 8000) |
+| `--port INTEGER` | vLLM port (default: 8000) |
+| `--router TEXT` | Prompt router: `litellm` (default) or `none` |
+| `--router-port INTEGER` | Prompt router port (default: 4000) |
 | `--max-model-len INTEGER` | *Advanced.* Override the auto-computed vLLM context length |
 | `--max-num-seqs INTEGER` | *Advanced.* Override the default concurrent-sequence cap (1) |
 | `--gpu-memory-util FLOAT` | *Advanced.* Override the auto-computed vLLM memory fraction |
@@ -389,6 +393,17 @@ relaylm providers add openai --key sk-... --base-url https://custom.example.com/
 relaylm providers add anthropic --key sk-ant-... --yes
 ```
 
+### Choose the Cloud Model
+
+Complex prompts go to `claude-sonnet-5-5` (Anthropic) or `gpt-5.6-sol`
+(OpenAI) by default. Pick another with `--model`:
+
+```bash
+relaylm providers add anthropic --key sk-ant-... --model claude-opus-5-5
+```
+
+Adding a provider updates a running router automatically.
+
 ### Listing Providers
 
 ```bash
@@ -402,9 +417,31 @@ anthropic: enabled=True, key set
 openai: enabled=True, no key
 ```
 
-### How Provider Fallback Works
+### Prompt Routing
 
-When configured, the router uses the local vLLM instance as the primary inference target. If the local model is unavailable or a request specifies a model not loaded locally, the router falls back to the configured cloud provider. The provider order is specified in the configuration file.
+`relaylm setup` starts a [LiteLLM](https://docs.litellm.ai/docs/proxy/auto_routing)
+proxy in front of vLLM. It scores each prompt with a local heuristic (no
+extra model call) and picks a tier:
+
+| Tier | Goes to |
+|------|---------|
+| Simple, medium | Local vLLM model |
+| Complex, reasoning | First cloud provider in `fallback.order` (local if none) |
+
+The router serves these model names:
+
+- `relaylm-auto`: automatic routing (use this in your agent)
+- `local`: always the local model
+- `anthropic` / `openai`: always that provider
+
+It speaks both the OpenAI API (`/v1/chat/completions`) and the Anthropic API
+(`/v1/messages`). To run without a router, use `relaylm setup --router none`;
+this removes the router container and agents talk to vLLM directly.
+
+The router needs an API key, because it spends your cloud credits and other
+users on the same machine can reach `127.0.0.1`. `relaylm setup` creates the
+key once, stores it in your keychain (service `relaylm-router`), and prints
+it. Give it to your agent as its API key.
 
 ---
 
@@ -424,10 +461,10 @@ If no supported agents are detected, the command lists Claude Code and OpenCode 
 
 ### Pointing your agent at the local router
 
-After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:8000/v1`):
+After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:4000/v1`, or `http://127.0.0.1:8000/v1` with `--router none`). Use model `relaylm-auto` with the router, or the served model id without it:
 
-- **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:8000`) and `env.ANTHROPIC_MODEL` to the served model id.
-- **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
+- **Claude Code** — in `~/.claude/settings.json`, set `env.ANTHROPIC_BASE_URL` to the router URL without `/v1` (default `http://127.0.0.1:4000`), `env.ANTHROPIC_AUTH_TOKEN` to the router API key printed by `relaylm setup`, and `env.ANTHROPIC_MODEL` to `relaylm-auto`.
+- **OpenCode** — in `~/.config/opencode/opencode.json`, add an OpenAI-compatible provider (`"npm": "@ai-sdk/openai-compatible"`) with `options.baseURL` set to the router URL and `options.apiKey` set to the router API key, list the served model under its `models`, and set `model` to `<provider>/<model-id>`.
 
 ### Dry run
 

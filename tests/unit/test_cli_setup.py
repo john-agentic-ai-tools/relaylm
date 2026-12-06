@@ -32,14 +32,28 @@ def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
     return m
 
 
+def _router() -> MagicMock:
+    r = MagicMock()
+    r.reconcile.return_value = ("rid", False)
+    r.wait_until_ready.return_value = True
+    r.endpoint_url = "http://127.0.0.1:4000/v1"
+    return r
+
+
 def _run(
     args: list[str],
     manager: MagicMock,
     hw: HardwareProfile = HW,
     access: str | Callable[[str, str | None], str] = "ok",
+    router: MagicMock | None = None,
+    connect: MagicMock | None = None,
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
+    router = router or _router()
     with (
+        patch("relaylm.router.litellm.LiteLLMManager", return_value=router),
+        patch("relaylm.container.runtime.ensure_network"),
+        patch("relaylm.container.runtime.connect_network", connect or MagicMock()),
         patch("relaylm.models.access.check_access", side_effect=check),
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
@@ -58,7 +72,48 @@ def test_setup_uses_port_and_saves_it() -> None:
     result, ctor = _run(["--port", "9000"], manager)
     assert result.exit_code == 0, result.output
     assert ctor.call_args.kwargs["port"] == 9000
+    saved = load_config()["router"]
+    assert saved["vllm_port"] == 9000
+    assert saved["type"] == "litellm"
+    assert saved["port"] == 4000
+
+
+def test_setup_starts_router_by_default() -> None:
+    router = _router()
+    connect = MagicMock()
+    result, _ = _run([], _manager(), router=router, connect=connect)
+    assert result.exit_code == 0, result.output
+    # The router reaches vLLM only through this network alias.
+    connect.assert_called_once_with("docker", "relaylm", "cid", "relaylm-vllm")
+    router.reconcile.assert_called_once()
+    assert "relaylm-auto" in result.output
+    assert "API key for the router: sk-" in result.output
+    assert "Router ready at http://127.0.0.1:4000/v1" in result.output
+
+
+def test_setup_router_none_removes_router_and_uses_vllm() -> None:
+    router = _router()
+    result, _ = _run(["--router", "none", "--port", "9000"], _manager(), router=router)
+    assert result.exit_code == 0, result.output
+    router.reconcile.assert_not_called()
+    router.remove.assert_called_once()
     assert load_config()["router"]["port"] == 9000
+    assert "Router ready at http://127.0.0.1:9000/v1" in result.output
+
+
+def test_setup_rejects_unknown_router() -> None:
+    manager = _manager()
+    result, _ = _run(["--router", "bogus"], manager)
+    assert result.exit_code == 2
+    manager.reconcile.assert_not_called()
+
+
+def test_setup_fails_when_router_does_not_start() -> None:
+    router = _router()
+    router.reconcile.side_effect = RuntimeError("pull failed")
+    result, _ = _run([], _manager(), router=router)
+    assert result.exit_code == 1
+    assert "pull failed" in result.output
 
 
 def test_setup_rejects_multiple_models() -> None:
@@ -127,3 +182,29 @@ def test_auto_selection_skips_gated_models() -> None:
     chosen = manager.reconcile.call_args.kwargs["specs"][0].name
     assert chosen != best.name
     assert f"Skipping {best.name}" in result.output
+
+
+def test_providers_add_recreates_router_so_new_key_applies() -> None:
+    save_config(
+        {
+            "container_runtime": "podman",
+            "models": [{"name": "Qwen/Qwen3-8B"}],
+            "router": {"type": "litellm", "port": 4100, "vllm_port": 8000},
+        }
+    )
+    router = _router()
+    router.reconcile.return_value = ("rid", True)
+    with patch("relaylm.router.litellm.LiteLLMManager", return_value=router) as cls:
+        result = runner.invoke(
+            app, ["providers", "add", "anthropic", "--key", "sk-new", "--yes"]
+        )
+    assert result.exit_code == 0, result.output
+    assert cls.call_args.args == ("podman",)
+    assert cls.call_args.kwargs == {"port": 4100}
+    router.remove.assert_called_once()
+    litellm_config, env = router.reconcile.call_args.args
+    assert env["ANTHROPIC_API_KEY"] == "sk-new"
+    tiers = litellm_config["model_list"][-1]["litellm_params"][
+        "complexity_router_config"
+    ]["tiers"]
+    assert tiers["COMPLEX"] == "anthropic"

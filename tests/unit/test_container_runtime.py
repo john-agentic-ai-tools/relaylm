@@ -275,6 +275,44 @@ class TestTailLogs:
             assert runtime.tail_logs("docker", "cid") == ""
 
 
+class TestNetworks:
+    def test_network_flag_precedes_image(self) -> None:
+        completed = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch("subprocess.run", return_value=completed) as run:
+            runtime.run_container("docker", "img", network="relaylm")
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index("--network") + 1] == "relaylm"
+        assert cmd.index("--network") < cmd.index("img")
+
+    def test_create_ok_when_network_already_exists(self) -> None:
+        done = MagicMock(
+            returncode=1, stderr="network with name relaylm already exists"
+        )
+        with patch("subprocess.run", return_value=done) as run:
+            runtime.ensure_network("docker", "relaylm")
+        assert run.call_args.args[0] == ["docker", "network", "create", "relaylm"]
+
+    def test_connect_ok_when_already_connected(self) -> None:
+        done = MagicMock(returncode=125, stderr="cid is already connected")
+        with patch("subprocess.run", return_value=done) as run:
+            runtime.connect_network("podman", "relaylm", "cid", "relaylm-vllm")
+        assert run.call_args.args[0] == [
+            "podman",
+            "network",
+            "connect",
+            "--alias",
+            "relaylm-vllm",
+            "relaylm",
+            "cid",
+        ]
+
+    def test_real_failure_raises(self) -> None:
+        done = MagicMock(returncode=1, stderr="permission denied")
+        with patch("subprocess.run", return_value=done):
+            with pytest.raises(RuntimeError, match="permission denied"):
+                runtime.ensure_network("docker", "relaylm")
+
+
 @pytest.fixture(autouse=True)
 def _no_real_subprocess() -> None:
     # Defensive: ensure we never accidentally spawn real subprocesses in these tests.

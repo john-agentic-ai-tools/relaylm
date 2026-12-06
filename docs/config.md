@@ -26,13 +26,16 @@ fallback:
     - anthropic
   timeout_seconds: 30
 router:
+  type: litellm
   host: 127.0.0.1
-  port: 8000
+  port: 4000
+  vllm_port: 8000
 providers:
   anthropic:
     enabled: true
     base_url: https://api.anthropic.com/v1
     keychain_service: relaylm-anthropic
+    model: claude-sonnet-5-5
 ```
 
 ### Field Descriptions
@@ -48,12 +51,19 @@ providers:
 | `models[].args` | object | no | Additional vLLM arguments |
 | `fallback.order` | array | no | Provider fallback priority |
 | `fallback.timeout_seconds` | int | no | Fallback request timeout |
+| `router.type` | string | no | Prompt router: `litellm` or `none` |
 | `router.host` | string | no | Router bind address |
-| `router.port` | int | no | Router port |
+| `router.port` | int | no | Port agents connect to (router, or vLLM when `type: none`) |
+| `router.vllm_port` | int | no | vLLM port |
 | `providers` | object | no | Configured external providers |
 | `providers.{name}.enabled` | bool | yes | Whether provider is active |
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
 | `providers.{name}.keychain_service` | string | yes | Keychain service name for API key |
+| `providers.{name}.model` | string | no | Cloud model that complex prompts are routed to |
+
+The generated router config lives at `~/.config/relaylm/router/litellm.yml`.
+It holds no API keys; keys reach the router container as environment
+variables.
 
 ## Example: Full Configuration with Multiple Providers
 
@@ -73,8 +83,10 @@ fallback:
     - openai
   timeout_seconds: 60
 router:
+  type: litellm
   host: 127.0.0.1
-  port: 8000
+  port: 4000
+  vllm_port: 8000
 providers:
   anthropic:
     enabled: true

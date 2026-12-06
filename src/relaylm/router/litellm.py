@@ -1,0 +1,205 @@
+"""LiteLLM proxy as the prompt router: easy prompts stay local, hard ones go
+to the first configured cloud provider. Stand-in until the Rust router ships.
+"""
+
+import hashlib
+import secrets
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+import yaml
+
+from relaylm.config.loader import CONFIG_DIR
+from relaylm.container.runtime import (
+    container_status,
+    ensure_network,
+    image_exists,
+    list_managed_containers,
+    pull_image,
+    remove_container,
+    run_container,
+)
+from relaylm.container.vllm import CONFIG_LABEL, CONTAINER_PORT, MANAGED_LABEL
+from relaylm.providers.keychain import get_key, store_key
+from relaylm.providers.manager import DEFAULT_MODELS, DEFAULT_URLS
+
+ROUTERS = ("litellm", "none")
+# Pinned: the auto-router config keys are still beta upstream (since v1.94).
+ROUTER_IMAGE = "ghcr.io/berriai/litellm:v1.108.9"
+ROUTER_PORT = 4000
+NETWORK = "relaylm"
+VLLM_ALIAS = "relaylm-vllm"
+AUTO_MODEL = "relaylm-auto"
+CONFIG_FILE = CONFIG_DIR / "router" / "litellm.yml"
+# Distinct value: VLLMManager.reconcile removes every relaylm.managed=true.
+_ROLE = "router"
+_MASTER_KEY_SERVICE = "relaylm-router"
+
+
+def build_litellm_config(
+    local_model: str, providers: dict[str, dict[str, Any]], order: list[str]
+) -> dict[str, Any]:
+    """LiteLLM proxy config. `providers` holds only those with a usable key."""
+    model_list: list[dict[str, Any]] = [
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"hosted_vllm/{local_model}",
+                "api_base": f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",
+            },
+        }
+    ]
+    cloud: str | None = None
+    for name in dict.fromkeys([*order, *providers]):
+        cfg = providers.get(name)
+        if cfg is None or name not in DEFAULT_MODELS:
+            continue
+        params = {
+            "model": f"{name}/{cfg.get('model') or DEFAULT_MODELS[name]}",
+            "api_key": f"os.environ/{name.upper()}_API_KEY",
+        }
+        base_url = cfg.get("base_url")
+        if base_url and base_url != DEFAULT_URLS[name]:
+            params["api_base"] = base_url
+        model_list.append({"model_name": name, "litellm_params": params})
+        cloud = cloud or name
+
+    hard = cloud or "local"
+    model_list.append(
+        {
+            "model_name": AUTO_MODEL,
+            "litellm_params": {
+                "model": "auto_router/complexity_router",
+                "complexity_router_config": {
+                    "tiers": {
+                        "SIMPLE": "local",
+                        "MEDIUM": "local",
+                        "COMPLEX": hard,
+                        "REASONING": hard,
+                    }
+                },
+                "complexity_router_default_model": "local",
+            },
+        }
+    )
+    return {
+        "model_list": model_list,
+        # The router spends cloud credits, so other local users need the key.
+        "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+    }
+
+
+def master_key() -> str:
+    """The router's API key: created once, then kept in the keychain."""
+    key = get_key(_MASTER_KEY_SERVICE)
+    if key is None:
+        key = "sk-" + secrets.token_urlsafe(24)  # LiteLLM wants the sk- prefix
+        store_key(_MASTER_KEY_SERVICE, key)
+    return key
+
+
+def router_inputs(
+    local_model: str, config: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """(litellm config, container env with API keys) from relaylm's config."""
+    usable: dict[str, dict[str, Any]] = {}
+    env: dict[str, str] = {"LITELLM_MASTER_KEY": master_key()}
+    for name, cfg in config.get("providers", {}).items():
+        if not cfg.get("enabled", False) or name not in DEFAULT_MODELS:
+            continue
+        key = get_key(cfg.get("keychain_service", f"relaylm-{name}"))
+        if key is None:
+            continue
+        usable[name] = cfg
+        env[f"{name.upper()}_API_KEY"] = key
+    order = config.get("fallback", {}).get("order", [])
+    return build_litellm_config(local_model, usable, order), env
+
+
+def config_signature(config_text: str, image: str, port: int) -> str:
+    # Key values are passed via env and never hashed, like HF_TOKEN for vLLM.
+    blob = f"{image}|{port}|{config_text}".encode()
+    return hashlib.sha1(blob, usedforsecurity=False).hexdigest()[:12]
+
+
+class LiteLLMManager:
+    def __init__(self, runtime: str, port: int = ROUTER_PORT):
+        self.runtime = runtime
+        self.port = port
+        self.image = ROUTER_IMAGE
+
+    @property
+    def endpoint_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def _existing(self) -> list[tuple[str, str, str]]:
+        return list_managed_containers(self.runtime, label=f"{MANAGED_LABEL}={_ROLE}")
+
+    def reconcile(
+        self, litellm_config: dict[str, Any], env: dict[str, str]
+    ) -> tuple[str, bool]:
+        """Reuse a running router with the same config, else recreate it.
+
+        Returns (container_id, reused).
+        """
+        text = yaml.safe_dump(litellm_config, sort_keys=True)
+        sig = config_signature(text, self.image, self.port)
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(text)
+
+        existing = self._existing()
+        match = next(
+            (cid for cid, st, s in existing if st == "running" and s == sig), None
+        )
+        for cid, _, _ in existing:
+            if cid != match:
+                remove_container(self.runtime, cid)
+        if match is not None:
+            return match, True
+
+        ensure_network(self.runtime, NETWORK)
+        if not image_exists(self.runtime, self.image):
+            rc = pull_image(self.runtime, self.image)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Failed to pull {self.image} (exit code {rc}). "
+                    f"Try `{self.runtime} pull {self.image}` manually for details."
+                )
+        result = run_container(
+            runtime=self.runtime,
+            image=self.image,
+            ports={self.port: ROUTER_PORT},
+            volumes=[f"{CONFIG_FILE}:/app/config.yaml:ro"],
+            env=env,
+            extra_args=["--config", "/app/config.yaml", "--port", str(ROUTER_PORT)],
+            labels={MANAGED_LABEL: _ROLE, CONFIG_LABEL: sig},
+            network=NETWORK,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Failed to start router container: {result.stderr.strip()}"
+            )
+        return (result.stdout or "").strip(), False
+
+    def remove(self) -> None:
+        for cid, _, _ in self._existing():
+            remove_container(self.runtime, cid)
+
+    def wait_until_ready(
+        self, container_id: str, timeout: float = 180.0, poll_interval: float = 2.0
+    ) -> bool:
+        url = f"http://127.0.0.1:{self.port}/health/liveliness"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    if 200 <= resp.status < 300:
+                        return True
+            except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
+                pass
+            if container_status(self.runtime, container_id) in ("exited", "dead"):
+                return False
+            time.sleep(poll_interval)
+        return False
