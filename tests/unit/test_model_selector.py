@@ -1,5 +1,7 @@
+import pytest
+
 from relaylm.hardware.detector import HardwareProfile
-from relaylm.models.registry import REGISTRY, ModelSpec
+from relaylm.models.registry import REGISTRY, ModelSpec, find
 from relaylm.models.selector import (
     resolve_specs,
     select_model,
@@ -8,7 +10,12 @@ from relaylm.models.selector import (
 
 
 def _hardware(
-    *, free_vram: float, total_vram: float, ram: float = 32.0
+    *,
+    free_vram: float,
+    total_vram: float,
+    ram: float = 32.0,
+    ram_available: float | None = None,
+    compute_cap: float | None = 8.6,
 ) -> HardwareProfile:
     return HardwareProfile(
         ram_gb=ram,
@@ -16,7 +23,14 @@ def _hardware(
         has_nvidia_gpu=True,
         gpu_vram_gb=[total_vram],
         gpu_vram_free_gb=[free_vram],
+        ram_available_gb=ram_available,
+        gpu_compute_cap=compute_cap,
     )
+
+
+def _ungated(spec: ModelSpec) -> bool:
+    # Most users have no Llama license on their HF account.
+    return not spec.name.startswith("meta-llama/")
 
 
 class TestSelectModel:
@@ -45,7 +59,9 @@ class TestSelectModel:
 
     def test_skips_models_without_tool_calling(self) -> None:
         # 8 GB card shared with another app: gemma-3-1b fits but can't call tools.
-        hp = _hardware(free_vram=4.9, total_vram=8.0, ram=32.0)
+        hp = _hardware(free_vram=4.1, total_vram=8.0, ram=32.0)
+        gemma = find("google/gemma-3-1b-it")
+        assert gemma is not None and gemma.min_runtime_gb(16384) < 4.1 * 0.9
         chosen = select_model(hp)
         assert chosen is not None and chosen.name == "Qwen/Qwen3-0.6B"
 
@@ -64,6 +80,57 @@ class TestSelectModel:
         chosen = select_model(hp)
         assert chosen is not None
         assert chosen.min_ram_gb <= 4.0
+
+    # The VRAM -> model table in docs/guide.md ("Auto-Sizing").
+    @pytest.mark.parametrize(
+        ("free", "expected"),
+        [
+            (5.0, "Qwen/Qwen3-0.6B"),
+            (6.6, "Qwen/Qwen3-4B-AWQ"),
+            (7.0, "Qwen/Qwen3-4B-AWQ"),  # RTX 3060 Ti 8 GB dev box
+            (11.0, "Qwen/Qwen3-8B-AWQ"),
+            (15.5, "Qwen/Qwen3-8B-AWQ"),  # 16 GB card: 14B-AWQ is just over
+            (16.2, "Qwen/Qwen3-14B-AWQ"),
+            (22.0, "Qwen/Qwen3-14B-AWQ"),
+        ],
+    )
+    def test_vram_table(self, free: float, expected: str) -> None:
+        hp = _hardware(free_vram=free, total_vram=24.0, ram=64.0)
+        chosen = select_model(hp, is_available=_ungated)
+        assert chosen is not None and chosen.name == expected
+
+    def test_docs_table_needs_column(self) -> None:
+        needs = {
+            "Qwen/Qwen3-0.6B": 3.6,
+            "Qwen/Qwen3-4B-AWQ": 5.8,
+            "Qwen/Qwen3-8B-AWQ": 9.8,
+            "Qwen/Qwen3-14B-AWQ": 14.5,
+        }
+        for name, gb in needs.items():
+            spec = find(name)
+            assert spec is not None
+            assert round(spec.min_runtime_gb(16384), 1) == gb, name
+
+    def test_pre_ampere_gpu_gets_no_awq(self) -> None:
+        hp = _hardware(free_vram=11.0, total_vram=12.0, ram=64.0, compute_cap=7.5)
+        chosen = select_model(hp, is_available=_ungated)
+        assert chosen is not None and chosen.quant is None
+
+    def test_unknown_compute_cap_allows_awq(self) -> None:
+        hp = _hardware(free_vram=7.0, total_vram=8.0, compute_cap=None)
+        chosen = select_model(hp, is_available=_ungated)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-4B-AWQ"
+
+    def test_equal_params_prefers_fp16_when_it_fits(self) -> None:
+        hp = _hardware(free_vram=40.0, total_vram=48.0, ram=128.0)
+        chosen = select_model(hp, is_available=lambda s: s.params_b <= 4.0)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-4B"
+
+    def test_low_available_ram_excludes_model_that_fits_vram(self) -> None:
+        # 8B-AWQ fits 11 GB of VRAM but needs ~9.3 GB of free RAM to load.
+        hp = _hardware(free_vram=11.0, total_vram=12.0, ram=64.0, ram_available=8.0)
+        chosen = select_model(hp, is_available=_ungated)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-4B-AWQ"
 
 
 class TestResolveSpecs:

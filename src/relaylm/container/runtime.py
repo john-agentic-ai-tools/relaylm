@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -193,6 +194,23 @@ def container_status(runtime: str, container_id: str) -> str:
         return "unknown"
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return "unknown"
+
+
+def container_args(runtime: str, container_id: str) -> list[str]:
+    """Return the arguments the container's entrypoint runs with, or []."""
+    try:
+        result = subprocess.run(
+            [runtime, "inspect", "--format", "{{json .Args}}", container_id],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            args = json.loads(result.stdout.strip() or "[]")
+            return [str(a) for a in args] if isinstance(args, list) else []
+    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
+        pass
+    return []
 
 
 def container_logs(runtime: str, container_id: str, lines: int) -> str:

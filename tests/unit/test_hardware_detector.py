@@ -1,5 +1,7 @@
 import subprocess
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
+
+import pytest
 
 from relaylm.hardware import detector
 from relaylm.hardware.detector import HardwareProfile, _read_cpu_cores, _read_meminfo
@@ -140,3 +142,42 @@ class TestHardwareProfileVram:
         )
         assert hp.primary_gpu_vram_gb == 8.0
         assert hp.primary_gpu_vram_free_gb == 7.0
+
+
+class TestNewProfileFields:
+    def test_available_ram_defaults_to_total(self) -> None:
+        assert HardwareProfile(ram_gb=16.0, cpu_cores=8).ram_available_gb == 16.0
+
+    def test_reads_mem_available(self) -> None:
+        meminfo = "MemTotal: 65536000 kB\nMemAvailable: 52428800 kB\n"
+        with patch("builtins.open", mock_open(read_data=meminfo)):
+            assert detector._read_mem_available() == 50.0
+
+    def test_mem_available_none_without_proc(self) -> None:
+        with patch("builtins.open", side_effect=FileNotFoundError):
+            assert detector._read_mem_available() is None
+
+    @pytest.mark.parametrize(
+        ("machine", "arch"),
+        [("AMD64", "x86_64"), ("x86_64", "x86_64"), ("aarch64", "arm64")],
+    )
+    def test_cpu_arch_normalized(self, machine: str, arch: str) -> None:
+        with patch("platform.machine", return_value=machine):
+            assert detector._cpu_arch() == arch
+
+    def test_parses_compute_cap(self) -> None:
+        completed = MagicMock(returncode=0, stdout="8.6\n7.5\n", stderr="")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed) as run,
+        ):
+            assert detector._gpu_compute_cap() == 8.6
+        assert "--query-gpu=compute_cap" in run.call_args.args[0]
+
+    def test_compute_cap_none_on_old_driver(self) -> None:
+        completed = MagicMock(returncode=2, stdout="", stderr="not a valid field")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed),
+        ):
+            assert detector._gpu_compute_cap() is None

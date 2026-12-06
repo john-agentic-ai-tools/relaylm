@@ -26,11 +26,14 @@
 
 ### GPU Recommendations
 
-GPU acceleration is recommended:
+Local inference needs an NVIDIA GPU:
 
 - **NVIDIA**: Any CUDA-compatible GPU with 4 GB+ VRAM. More VRAM means
-  RelayLM can pick a larger model automatically.
-- **AMD**: not supported yet. RelayLM runs the CUDA vLLM image only.
+  RelayLM can pick a larger model automatically. Quantized (4-bit AWQ)
+  models need an Ampere or newer GPU (RTX 30xx and later).
+- **AMD, Apple Silicon, no GPU**: not supported. RelayLM runs the CUDA
+  vLLM image only; `relaylm setup` stops early and points you at a cloud
+  provider instead.
 
 You do not need to pre-classify your hardware. At setup time RelayLM
 measures **free** GPU memory (not just total), looks up architectural
@@ -252,28 +255,58 @@ that actually fits your hardware:
    browsers, etc.).
 2. **Looks up the curated model registry** at
    `src/relaylm/models/registry.py`. Each entry has real architectural
-   numbers (parameter count, hidden size, layer count, dtype) used to
-   estimate runtime memory.
+   numbers (parameter count, layer count, KV heads, head size, dtype)
+   used to estimate runtime memory. Quantized entries also store their
+   measured download size.
 3. **Picks the largest model** whose weights + activations + KV cache at
    a 16,384-token minimum context fit inside 90% of your free VRAM (a
    small safety margin covers measurement drift). Coding agents need that
    much: OpenCode's own prompt and tools are over 8,192 tokens. Only models
-   vLLM can make tool calls with are picked, so Gemma 3 is skipped.
+   vLLM can make tool calls with are picked, so Gemma 3 is skipped. A
+   bigger model wins over a smaller one; at equal size, full precision
+   wins over 4-bit when it fits. The model must also fit in your
+   *available* RAM while it loads.
 4. **Computes vLLM flags** from the resolved model + your VRAM:
    `--gpu-memory-utilization` scales with how much VRAM is actually
    free; `--max-model-len` is sized so the KV cache fits in the
    remaining budget (capped at 32,768 to avoid over-reservation).
 
-Sample output on an 8 GB card with ~4.9 GB free:
+#### Quantized models
+
+On most developer GPUs (6–16 GB) the best fit is a 4-bit AWQ build of
+Qwen3. A 4B model in 4 bits needs less memory than a 1.7B model in FP16,
+and handles a coding agent's tools much better. vLLM detects the format
+from the model itself, so no extra flags are needed. What to expect:
+
+| Free VRAM | Expected pick | Needs (16k context) |
+|---|---|---|
+| ~4–6.5 GB | Qwen3-0.6B (Llama-3.2-1B if your HF account has access) | 3.6 GB |
+| ~6.5–11 GB | Qwen3-4B-AWQ | 5.8 GB |
+| ~11–16 GB | Qwen3-8B-AWQ | 9.8 GB |
+| ~16 GB+ | Qwen3-14B-AWQ | 14.5 GB |
+
+"Needs" is weights + overhead + KV cache; RelayLM keeps 10% spare, so
+free VRAM must be about needs / 0.9. A 16 GB card with a desktop running
+usually lands just under the 14B line and gets 8B-AWQ.
+
+Models under 3B parameters often invent tool names instead of calling
+tools. When setup picks one, it prints a warning: for agent work, add a
+cloud provider and use its model.
+
+If you rerun `relaylm setup` while vLLM is running, RelayLM counts the
+memory its own container holds as free. If a bigger model now fits, it
+switches to it; otherwise it keeps the running container.
+
+Sample output on an 8 GB card with ~7 GB free:
 
 ```text
-Detected hardware: HardwareProfile(ram=32.0GB, cpu=16 cores, nvidia=True,
-  vram_total=[8.0], vram_free=[4.9])
-Selected models: ['Qwen/Qwen3-0.6B']
-  weights: 1.2 GB (0.6B params, fp16)
-GPU budget: 4.64 GB (58% of 8.0 GB total, 4.9 GB free)
-Runtime allocation: weights 1.2 GB + overhead 0.7 GB + KV cache up to 2.8 GB
-Auto-tuned: --max-model-len 25839 --max-num-seqs 1 --gpu-memory-utilization 0.58
+Detected hardware: HardwareProfile(ram=64.0GB (52.3GB available), cpu=16 cores
+  x86_64, nvidia=True, compute_cap=8.6, vram_total=[8.0], vram_free=[7.0])
+Selected models: ['Qwen/Qwen3-4B-AWQ']
+  weights: 2.7 GB (4.0B params, int4)
+GPU budget: 6.64 GB (83% of 8.0 GB total, 7.0 GB free)
+Runtime allocation: weights 2.7 GB + overhead 0.9 GB + KV cache up to 3.1 GB
+Auto-tuned: --max-model-len 22351 --max-num-seqs 1 --gpu-memory-utilization 0.83
 ```
 
 If no registered model fits, setup exits with a clean error and points

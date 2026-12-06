@@ -22,6 +22,7 @@ HW = HardwareProfile(
 def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
     m = MagicMock()
     m.find_existing.return_value = existing or []
+    m.held_gpu_util.return_value = None
     m.reconcile.return_value = (
         "cid",
         False,
@@ -150,6 +151,55 @@ def test_rerun_with_running_container_keeps_saved_model() -> None:
     assert [s.name for s in specs] == ["Qwen/Qwen3-8B"]
 
 
+def _busy_8gb(free: float) -> HardwareProfile:
+    return HardwareProfile(
+        ram_gb=64.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[8.0],
+        gpu_vram_free_gb=[free],
+        gpu_compute_cap=8.6,
+    )
+
+
+def test_rerun_with_running_small_model_switches_to_bigger() -> None:
+    # 0.6B container holds 0.6 of 8 GB; with that counted, 4B-AWQ fits.
+    save_config({"models": [{"name": "Qwen/Qwen3-0.6B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_gpu_util.return_value = 0.6
+    result, _ = _run([], manager, hw=_busy_8gb(2.2))
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B-AWQ"
+    assert "switching from Qwen/Qwen3-0.6B to Qwen/Qwen3-4B-AWQ" in result.output
+
+
+def test_rerun_with_unchanged_pick_reuses_container() -> None:
+    save_config({"models": [{"name": "Qwen/Qwen3-4B-AWQ"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_gpu_util.return_value = 0.82
+    manager.reconcile.return_value = ("cid", True, None)
+    result, _ = _run([], manager, hw=_busy_8gb(0.8))
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B-AWQ"
+    assert "keeping the configured model" in result.output
+    assert "Reusing existing vLLM container" in result.output
+
+
+def test_small_model_prints_agent_warning() -> None:
+    result, _ = _run(["--models", "Qwen/Qwen3-0.6B"], _manager())
+    assert result.exit_code == 0, result.output
+    assert "under 3B parameters" in result.output
+
+
+def test_no_nvidia_gpu_exits_with_cloud_hint() -> None:
+    manager = _manager()
+    result, _ = _run([], manager, hw=HardwareProfile(ram_gb=16.0, cpu_cores=8))
+    assert result.exit_code == 1
+    assert "needs an NVIDIA GPU" in result.output
+    assert "relaylm providers add" in result.output
+    manager.reconcile.assert_not_called()
+
+
 def test_gated_model_fails_fast_with_steps() -> None:
     manager = _manager()
     result, _ = _run(
@@ -208,6 +258,7 @@ def test_providers_add_recreates_router_so_new_key_applies() -> None:
         "complexity_router_config"
     ]["tiers"]
     assert tiers["COMPLEX"] == "anthropic"
+
 
 def test_setup_explains_why_container_exited() -> None:
     manager = _manager()

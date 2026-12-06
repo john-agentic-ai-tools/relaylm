@@ -9,6 +9,7 @@ from pathlib import Path
 
 from relaylm.container.runtime import (
     PullProgress,
+    container_args,
     container_status,
     detect_runtime,
     image_exists,
@@ -42,6 +43,7 @@ _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
 _MAX_MODEL_LEN_CAP = 32768  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
+
 
 def _tool_args(model_name: str) -> list[str]:
     # Coding agents always send tool definitions; vLLM rejects them unless a
@@ -280,6 +282,23 @@ class VLLMManager:
     def find_existing(self) -> list[ManagedContainer]:
         rows = list_managed_containers(self.runtime)
         return [ManagedContainer(id=i, status=s, signature=g) for i, s, g in rows]
+
+    def held_gpu_util(self) -> float | None:
+        """`--gpu-memory-utilization` of our running container, if any.
+
+        That share of VRAM is ours to reuse when picking a model again.
+        """
+        for c in self.find_existing():
+            if c.status != "running":
+                continue
+            args = container_args(self.runtime, c.id)
+            if "--gpu-memory-utilization" in args:
+                i = args.index("--gpu-memory-utilization")
+                try:
+                    return float(args[i + 1])
+                except (IndexError, ValueError):
+                    return None
+        return None
 
     def reconcile(
         self,

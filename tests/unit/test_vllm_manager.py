@@ -14,9 +14,7 @@ def manager() -> vllm.VLLMManager:
 
 @pytest.fixture
 def primary_spec() -> ModelSpec:
-    return ModelSpec(
-        name="Qwen/Qwen3-0.6B", params_b=0.6, hidden_size=1024, num_layers=24
-    )
+    return ModelSpec(name="Qwen/Qwen3-0.6B", params_b=0.6, num_layers=24)
 
 
 def _hw_inputs() -> dict[str, float]:
@@ -90,7 +88,7 @@ class TestBuildVllmArgs:
         assert r.args[0:2] == ["--model", "Qwen/Qwen3-0.6B"]
 
     def test_auto_sizes_for_24gb_card(self) -> None:
-        big = ModelSpec(name="m", params_b=7.0, hidden_size=4096, num_layers=32)
+        big = ModelSpec(name="m", params_b=7.0, num_layers=32)
         r = vllm.build_vllm_args([big], total_vram_gb=24.0, free_vram_gb=22.0)
         # On a 24 GB card we can hit the upper util cap.
         assert r.util >= 0.85
@@ -120,7 +118,7 @@ class TestBuildVllmArgs:
 
     def test_floors_max_model_len_at_minimum(self) -> None:
         # Massive model on small card → tiny KV budget but never below 512.
-        big = ModelSpec(name="m", params_b=14.0, hidden_size=5120, num_layers=40)
+        big = ModelSpec(name="m", params_b=14.0, num_layers=40)
         r = vllm.build_vllm_args([big], total_vram_gb=8.0, free_vram_gb=6.0)
         assert r.max_model_len >= 512
 
@@ -134,8 +132,8 @@ class TestBuildVllmArgs:
         assert r.util * 24.0 <= 14.0
 
     def test_emits_single_model_flag(self) -> None:
-        a = ModelSpec(name="A", params_b=0.6, hidden_size=1024, num_layers=24)
-        b = ModelSpec(name="B", params_b=0.6, hidden_size=1024, num_layers=24)
+        a = ModelSpec(name="A", params_b=0.6, num_layers=24)
+        b = ModelSpec(name="B", params_b=0.6, num_layers=24)
         r = vllm.build_vllm_args([a, b], total_vram_gb=8.0, free_vram_gb=6.7)
         assert r.args.count("--model") == 1
 
@@ -151,16 +149,14 @@ class TestBuildVllmArgs:
         self, name: str, parser: str
     ) -> None:
         # Without these flags vLLM rejects every coding-agent request.
-        spec = ModelSpec(name=name, params_b=0.6, hidden_size=1024, num_layers=24)
+        spec = ModelSpec(name=name, params_b=0.6, num_layers=24)
         r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
         i = r.args.index("--tool-call-parser")
         assert r.args[i + 1] == parser
         assert "--enable-auto-tool-choice" in r.args
 
     def test_no_tool_flags_for_unknown_family(self) -> None:
-        spec = ModelSpec(
-            name="google/gemma-3-1b-it", params_b=1.0, hidden_size=1152, num_layers=26
-        )
+        spec = ModelSpec(name="google/gemma-3-1b-it", params_b=1.0, num_layers=26)
         r = vllm.build_vllm_args([spec], total_vram_gb=8.0, free_vram_gb=6.7)
         assert "--enable-auto-tool-choice" not in r.args
 
@@ -168,9 +164,7 @@ class TestBuildVllmArgs:
 def test_tool_flags_change_signature() -> None:
     # Containers started before tool support must be recreated, not reused.
     m = vllm.VLLMManager(runtime="docker")
-    qwen = ModelSpec(
-        name="Qwen/Qwen3-0.6B", params_b=0.6, hidden_size=1024, num_layers=28
-    )
+    qwen = ModelSpec(name="Qwen/Qwen3-0.6B", params_b=0.6, num_layers=28)
     before = vllm.compute_config_signature(
         model_names=[qwen.name],
         gpu=True,
@@ -660,3 +654,38 @@ class TestExplainStartupFailure:
 
     def test_no_logs(self) -> None:
         assert "no logs" in vllm.explain_startup_failure("", "m/x", has_token=True)
+
+
+def test_awq_spec_adds_no_quantization_flag() -> None:
+    # vLLM reads quantization_config from config.json and picks awq_marlin.
+    from relaylm.models.registry import find
+
+    awq, fp16 = find("Qwen/Qwen3-4B-AWQ"), find("Qwen/Qwen3-4B")
+    assert awq is not None and fp16 is not None
+    a = vllm.build_vllm_args([awq], total_vram_gb=8.0, free_vram_gb=7.0)
+    f = vllm.build_vllm_args([fp16], total_vram_gb=8.0, free_vram_gb=7.0)
+    assert not any("quantization" in x for x in a.args)
+    assert a.args[2:4] == f.args[2:4]  # same --gpu-memory-utilization
+    m = vllm.VLLMManager(runtime="docker")
+    assert m._signature([awq], True, None) != m._signature([fp16], True, None)
+
+
+class TestHeldGpuUtil:
+    def _held(self, rows: list[tuple[str, str, str]], args: list[str]) -> float | None:
+        m = vllm.VLLMManager(runtime="docker")
+        with (
+            patch.object(vllm, "list_managed_containers", return_value=rows),
+            patch.object(vllm, "container_args", return_value=args),
+        ):
+            return m.held_gpu_util()
+
+    def test_reads_util_from_running_container(self) -> None:
+        args = ["--model", "Qwen/Qwen3-0.6B", "--gpu-memory-utilization", "0.61"]
+        assert self._held([("id1", "running", "sig")], args) == 0.61
+
+    def test_none_when_only_exited(self) -> None:
+        args = ["--gpu-memory-utilization", "0.61"]
+        assert self._held([("id1", "exited", "sig")], args) is None
+
+    def test_none_when_flag_missing(self) -> None:
+        assert self._held([("id1", "running", "sig")], ["--model", "x"]) is None

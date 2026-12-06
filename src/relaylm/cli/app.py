@@ -1,3 +1,4 @@
+import copy
 import getpass
 import os
 import sys
@@ -139,6 +140,16 @@ def setup(
             "install the Windows-side NVIDIA CUDA on WSL driver and verify "
             "`nvidia-smi` works inside this distro."
         )
+    if not hardware.has_nvidia_gpu:
+        # vLLM's image is CUDA-only, and its CPU backend is too slow for agents.
+        typer.echo(
+            "Local inference needs an NVIDIA GPU (none found; macOS is not "
+            "supported). Use a cloud provider instead:\n"
+            "  relaylm providers add anthropic --key sk-ant-...\n"
+            "  relaylm providers add openai    --key sk-...",
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
     rt = runtime or detect_runtime()
     if rt is None:
@@ -213,12 +224,23 @@ def setup(
     else:
         saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
         running = any(c.status == "running" for c in manager.find_existing())
-        if saved and running:
-            # Our own container holds most of the VRAM right now, so a fresh
+        current = resolve_specs(saved[:1])[0] if saved and running else None
+        held_util = manager.held_gpu_util() if current else None
+        if current and held_util is None:
+            # Can't tell how much VRAM our container holds, so a fresh
             # selection would see no room. Keep the model it is serving.
             typer.echo("vLLM is already running; keeping the configured model.")
-            selected_specs = resolve_specs(saved[:1])
+            selected_specs = [current]
         else:
+            select_hw = hardware
+            if held_util is not None:
+                # Our container's share of VRAM is ours to reuse.
+                total = hardware.primary_gpu_vram_gb
+                select_hw = copy.copy(hardware)
+                select_hw.gpu_vram_free_gb = [
+                    min(total, hardware.primary_gpu_vram_free_gb + held_util * total),
+                    *hardware.gpu_vram_free_gb[1:],
+                ]
             skipped: list[str] = []
 
             def _available(spec: ModelSpec) -> bool:
@@ -227,12 +249,22 @@ def setup(
                     return False
                 return True
 
-            chosen = select_model(hardware, is_available=_available)
+            chosen = select_model(select_hw, is_available=_available)
             for name in skipped:
                 typer.echo(
                     f"Skipping {name}: gated model, your account has no access. "
                     f"Accept the license at https://huggingface.co/{name} "
                     "and set HF_TOKEN to use it."
+                )
+            if current is not None and (
+                chosen is None or chosen.params_b <= current.params_b
+            ):
+                typer.echo("vLLM is already running; keeping the configured model.")
+                chosen = current
+            elif current is not None and chosen is not None:
+                typer.echo(
+                    f"Your GPU can run a bigger model: switching from "
+                    f"{current.name} to {chosen.name}."
                 )
             if chosen is None:
                 free_gb = hardware.primary_gpu_vram_free_gb
@@ -254,6 +286,12 @@ def setup(
         f"  weights: {primary.weights_gb:.1f} GB ({primary.params_b}B params, "
         f"{primary.dtype})"
     )
+    if primary.params_b < 3:
+        typer.echo(
+            f"Warning: {primary.name} has under 3B parameters, so coding agents "
+            "will often fail to call tools. For agent work, add a cloud provider "
+            "(`relaylm providers add ...`) and use its model, e.g. `anthropic`."
+        )
 
     use_gpu = hardware.has_nvidia_gpu
     overrides = VLLMOverrides(

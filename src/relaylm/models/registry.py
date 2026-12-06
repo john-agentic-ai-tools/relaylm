@@ -1,16 +1,15 @@
 """Curated catalog of vLLM-compatible models with real architecture
 parameters, used to right-size GPU memory at setup time.
 
-Each entry's numbers come from the model's HF `config.json`. To add a
-new model, look up `hidden_size`, `num_hidden_layers`, and the
-parameter count; FP16 is the assumed dtype unless the upstream model
-ships in a different precision.
+Each entry's numbers come from the model's HF `config.json`
+(`num_hidden_layers`, `num_key_value_heads`, `head_dim`). Quantized
+entries also carry `disk_gb`, the measured size of their safetensors:
+AWQ keeps embeddings and the LM head in FP16, so params × 0.5 bytes
+underestimates them.
 """
 
 from dataclasses import dataclass
 
-# Per-element byte sizes for common dtypes (weights and KV cache assume
-# the same dtype unless the model card says otherwise).
 _BYTES_PER_PARAM: dict[str, float] = {
     "fp32": 4.0,
     "fp16": 2.0,
@@ -31,10 +30,16 @@ class ModelSpec:
 
     name: str
     params_b: float
-    hidden_size: int
     num_layers: int
+    # Grouped-query attention: KV size depends on KV heads, not hidden size.
+    # 8 × 128 matches every Qwen3, Llama 3 and Mistral entry below.
+    num_kv_heads: int = 8
+    head_dim: int = 128
     dtype: str = "fp16"
-    min_ram_gb: float = 8.0
+    # vLLM keeps the KV cache in FP16 even for int4 weights.
+    kv_dtype: str = "fp16"
+    quant: str | None = None
+    disk_gb: float | None = None
 
     @property
     def bytes_per_param(self) -> float:
@@ -42,7 +47,14 @@ class ModelSpec:
 
     @property
     def weights_gb(self) -> float:
+        if self.disk_gb is not None:
+            return self.disk_gb
         return self.params_b * self.bytes_per_param
+
+    @property
+    def min_ram_gb(self) -> float:
+        # vLLM reads the safetensors into host memory while loading.
+        return self.weights_gb * 1.2 + 2
 
     @property
     def overhead_gb(self) -> float:
@@ -50,8 +62,8 @@ class ModelSpec:
 
     @property
     def kv_bytes_per_token(self) -> int:
-        # Key + value, full precision of the KV elements (matches model dtype).
-        return int(2 * self.hidden_size * self.num_layers * self.bytes_per_param)
+        kv_bytes = _BYTES_PER_PARAM.get(self.kv_dtype, 2.0)
+        return int(2 * self.num_kv_heads * self.head_dim * self.num_layers * kv_bytes)
 
     def min_runtime_gb(self, context_tokens: int = 2048) -> float:
         kv_gb = (self.kv_bytes_per_token * context_tokens) / 1024**3  # GiB, as VRAM
@@ -59,78 +71,58 @@ class ModelSpec:
 
 
 # Curated registry. Numbers verified against published HF config.json
-# files. Entries are ordered roughly by size for readability; selection
-# logic sorts by params_b descending.
+# files. Selection sorts by params_b, then precision, descending.
 REGISTRY: tuple[ModelSpec, ...] = (
+    ModelSpec(name="Qwen/Qwen3-0.6B", params_b=0.6, num_layers=28),
+    ModelSpec(name="Qwen/Qwen3-1.7B", params_b=1.7, num_layers=28),
+    ModelSpec(name="Qwen/Qwen3-4B", params_b=4.0, num_layers=36),
+    ModelSpec(name="Qwen/Qwen3-8B", params_b=8.2, num_layers=36),
+    ModelSpec(name="Qwen/Qwen3-14B", params_b=14.8, num_layers=40),
     ModelSpec(
-        name="Qwen/Qwen3-0.6B",
-        params_b=0.6,
-        hidden_size=1024,
-        num_layers=28,
-        min_ram_gb=4.0,
-    ),
-    ModelSpec(
-        name="Qwen/Qwen3-1.7B",
-        params_b=1.7,
-        hidden_size=2048,
-        num_layers=28,
-        min_ram_gb=6.0,
-    ),
-    ModelSpec(
-        name="Qwen/Qwen3-4B",
+        name="Qwen/Qwen3-4B-AWQ",
         params_b=4.0,
-        hidden_size=2560,
         num_layers=36,
-        min_ram_gb=8.0,
+        dtype="int4",
+        quant="awq",
+        disk_gb=2.67,
     ),
     ModelSpec(
-        name="Qwen/Qwen3-8B",
+        name="Qwen/Qwen3-8B-AWQ",
         params_b=8.2,
-        hidden_size=4096,
         num_layers=36,
-        min_ram_gb=16.0,
+        dtype="int4",
+        quant="awq",
+        disk_gb=6.10,
     ),
     ModelSpec(
-        name="Qwen/Qwen3-14B",
+        name="Qwen/Qwen3-14B-AWQ",
         params_b=14.8,
-        hidden_size=5120,
         num_layers=40,
-        min_ram_gb=28.0,
+        dtype="int4",
+        quant="awq",
+        disk_gb=9.98,
     ),
-    ModelSpec(
-        name="mistralai/Mistral-7B-Instruct-v0.3",
-        params_b=7.25,
-        hidden_size=4096,
-        num_layers=32,
-        min_ram_gb=14.0,
-    ),
+    ModelSpec(name="mistralai/Mistral-7B-Instruct-v0.3", params_b=7.25, num_layers=32),
     ModelSpec(
         name="meta-llama/Llama-3.2-1B-Instruct",
         params_b=1.24,
-        hidden_size=2048,
         num_layers=16,
-        min_ram_gb=4.0,
+        head_dim=64,
     ),
-    ModelSpec(
-        name="meta-llama/Llama-3.2-3B-Instruct",
-        params_b=3.21,
-        hidden_size=3072,
-        num_layers=28,
-        min_ram_gb=8.0,
-    ),
+    ModelSpec(name="meta-llama/Llama-3.2-3B-Instruct", params_b=3.21, num_layers=28),
     ModelSpec(
         name="google/gemma-3-1b-it",
         params_b=1.0,
-        hidden_size=1152,
         num_layers=26,
-        min_ram_gb=4.0,
+        num_kv_heads=1,
+        head_dim=256,
     ),
     ModelSpec(
         name="google/gemma-3-4b-it",
         params_b=4.3,
-        hidden_size=2560,
         num_layers=34,
-        min_ram_gb=8.0,
+        num_kv_heads=4,
+        head_dim=256,
     ),
 )
 
@@ -162,28 +154,21 @@ def heuristic_spec(name: str) -> ModelSpec:
     """Best-effort `ModelSpec` for a model not in the registry.
 
     Used when the user passes `--models <hf-id>` for an unknown model.
-    Conservative defaults (assumes FP16, mid-range hidden/layer counts);
+    Conservative defaults (assumes FP16, 8 KV heads × 128, layer count
+    scaled by size);
     `params_b` is estimated from a number embedded in the model name
     (e.g. "...-7B-..." → 7.0). Defaults to 1.0 if no hint is found.
     """
     params_b = _params_from_name(name)
-    # Conservative hidden/layer guesses scale gently with size.
     if params_b < 2:
-        hidden, layers = 2048, 24
+        layers = 24
     elif params_b < 5:
-        hidden, layers = 3072, 28
+        layers = 28
     elif params_b < 10:
-        hidden, layers = 4096, 32
+        layers = 32
     else:
-        hidden, layers = 5120, 40
-    return ModelSpec(
-        name=name,
-        params_b=params_b,
-        hidden_size=hidden,
-        num_layers=layers,
-        dtype="fp16",
-        min_ram_gb=max(4.0, params_b * 2),
-    )
+        layers = 40
+    return ModelSpec(name=name, params_b=params_b, num_layers=layers)
 
 
 def _params_from_name(name: str) -> float:
