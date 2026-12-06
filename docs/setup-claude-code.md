@@ -21,8 +21,8 @@ Once Claude Code points at RelayLM, it sends the router key, not your
 subscription login. Your subscription stays untouched, and RelayLM traffic
 does not count against its limits.
 
-To test without paying, use a free cloud model instead. Follow step 3 of
-[the OpenCode guide](setup-opencode.md#3-add-opencode-zen-as-the-cloud-provider)
+To test without paying, use a free cloud model instead. Follow steps 1 and
+3 of [the OpenCode guide](setup-opencode.md#1-get-a-free-openrouter-api-key)
 and skip step 2 below. Claude Code works with that setup too.
 
 ## Before you start
@@ -59,21 +59,30 @@ Replace `$KEY` with the router API key.
 KEY=sk-...
 
 # Simple: should stay local
-curl -s http://127.0.0.1:4000/v1/messages \
+curl -si http://127.0.0.1:4000/v1/messages \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{"model":"relaylm-auto","max_tokens":50,"messages":[{"role":"user","content":"Reply with the word hello."}]}' \
-  | grep -o '"model":"[^"]*"'
+  | grep -iE '^x-litellm-(model-name|complexity-router-tier)|"error"'
 
 # Complex: should go to Claude
-curl -s http://127.0.0.1:4000/v1/messages \
+curl -si http://127.0.0.1:4000/v1/messages \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{"model":"relaylm-auto","max_tokens":200,"messages":[{"role":"user","content":"Refactor a Python class to use dependency injection. Keep it short."}]}' \
-  | grep -o '"model":"[^"]*"'
+  | grep -iE '^x-litellm-(model-name|complexity-router-tier)|"error"'
 ```
 
-The first should name your local model, the second `claude-sonnet-5-5`.
+The router reports its decision in response headers:
+
+| | `x-litellm-complexity-router-tier` | `x-litellm-model-name` |
+|---|---|---|
+| Simple prompt | `SIMPLE` or `MEDIUM` | `hosted_vllm/<your local model>` |
+| Complex prompt | `COMPLEX` | `anthropic/claude-sonnet-5-5` |
+
+The response body's `model` field always says `relaylm-auto`, so do not use
+it to tell where a prompt went. A line with `"error"` means the router chose
+a backend, but that backend refused. The message says why.
 
 ## 4. Point Claude Code at the router
 

@@ -35,6 +35,12 @@ class TestBuildConfig:
         names = [m["model_name"] for m in cfg["model_list"]]
         assert names == ["local", "anthropic", "openai", "relaylm-auto"]
 
+    def test_anthropic_messages_use_chat_completions(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, [])
+        assert cfg["litellm_settings"] == {
+            "use_chat_completions_url_for_anthropic_messages": True
+        }
+
     def test_default_base_url_omitted_custom_kept(self) -> None:
         providers = {
             "anthropic": {"base_url": "https://api.anthropic.com/v1"},

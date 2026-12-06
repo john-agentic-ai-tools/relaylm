@@ -39,6 +39,20 @@ commands below work exactly as on Linux. See
 [Running on Windows (WSL2)](docs/guide.md#windows-wsl2) for prerequisite
 setup.
 
+If you use the same checkout from both WSL and Windows (for example a clone
+under `/mnt/c/...`), give WSL its own virtualenv. Otherwise each side's
+`uv run` tries to rebuild the other's `.venv`, and Windows fails with
+`failed to remove file ...\.venv\lib64: Access is denied`. Add this to your
+WSL `~/.bashrc`:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=.venv-linux
+```
+
+WSL then uses `.venv-linux` and Windows keeps `.venv`. If you already hit
+the error, remove the broken venv from WSL with `rm -rf .venv`, or from
+Windows with `cmd /c rmdir .venv\lib64`.
+
 ## Running Tests
 
 ```bash

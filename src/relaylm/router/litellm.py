@@ -97,6 +97,10 @@ def build_litellm_config(
         "model_list": model_list,
         # The router spends cloud credits, so other local users need the key.
         "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
+        # Claude Code's /v1/messages would otherwise reach "openai" providers
+        # via the Responses API, which OpenAI-compatible hosts (OpenRouter,
+        # vLLM-style servers) may lack; chat completions works everywhere.
+        "litellm_settings": {"use_chat_completions_url_for_anthropic_messages": True},
     }
 
 

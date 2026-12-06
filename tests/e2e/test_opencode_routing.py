@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from relaylm.config.loader import load_config, save_config
-from relaylm.container.runtime import ensure_network, list_managed_containers
+from relaylm.container.runtime import ensure_network
 from relaylm.providers.manager import ProviderManager
 from relaylm.router import litellm
 from relaylm.router.policy import DEFAULT_COMPLEX_KEYWORDS
@@ -52,7 +52,13 @@ COMPLEX = (
 
 def _docker(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [RT, *args], capture_output=True, text=True, timeout=600, check=False
+        [RT, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+        check=False,
     )
 
 
@@ -60,11 +66,10 @@ def _docker(*args: str) -> subprocess.CompletedProcess[str]:
 def router_key() -> Iterator[str]:
     if shutil.which(RT) is None or shutil.which("opencode") is None:
         pytest.skip("needs docker and opencode on PATH")
-    if list_managed_containers(RT, label="relaylm.managed=router"):
-        pytest.skip("a RelayLM router container exists; this test would replace it")
-
     mp = pytest.MonkeyPatch()
     mp.setattr(litellm, "NETWORK", NET)
+    # Own label, so reconcile/remove never touch a real router container.
+    mp.setattr(litellm, "_ROLE", "router-e2e")
     ensure_network(RT, NET)
     stub = _docker(
         "run", "-d", "--label", "relaylm.e2e=true",
@@ -93,6 +98,10 @@ def router_key() -> Iterator[str]:
         assert mgr.wait_until_ready(cid), _docker("logs", cid).stderr[-3000:]
         yield env["LITELLM_MASTER_KEY"]
     finally:
+        if os.environ.get("RELAYLM_E2E_LOGS") == "1":
+            for cid, *_ in mgr._existing():
+                logs = _docker("logs", cid)
+                print("\n--- router logs ---\n" + logs.stdout + logs.stderr)
         mgr.remove()
         _docker("rm", "-f", stub_id)
         _docker("network", "rm", NET)
@@ -157,6 +166,60 @@ def test_router_rejects_requests_without_key(router_key: str) -> None:
     with pytest.raises(urllib.error.HTTPError) as err:
         urllib.request.urlopen(req, timeout=30)
     assert err.value.code in (401, 403)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "model_name", "tier"),
+    [
+        (SIMPLE, "hosted_vllm/stub-local", "SIMPLE"),
+        (COMPLEX, "openai/stub-cloud", "COMPLEX"),
+    ],
+)
+def test_response_headers_show_route(
+    router_key: str, prompt: str, model_name: str, tier: str
+) -> None:
+    # The setup guides tell users to read these headers; the body's "model"
+    # field only echoes "relaylm-auto".
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/v1/chat/completions",
+        data=json.dumps(
+            {
+                "model": litellm.AUTO_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {router_key}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        assert resp.headers["x-litellm-model-name"] == model_name
+        assert resp.headers["x-litellm-complexity-router-tier"] == tier
+
+
+def test_anthropic_messages_endpoint_routes_and_reports(router_key: str) -> None:
+    # Claude Code talks to /v1/messages; docs/setup-claude-code.md checks these.
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/v1/messages",
+        data=json.dumps(
+            {
+                "model": litellm.AUTO_MODEL,
+                "max_tokens": 50,
+                "messages": [{"role": "user", "content": COMPLEX}],
+            }
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {router_key}",
+            "anthropic-version": "2023-06-01",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        body = json.loads(resp.read())
+        assert resp.headers["x-litellm-complexity-router-tier"] == "COMPLEX"
+        assert resp.headers["x-litellm-model-name"] == "openai/stub-cloud"
+    assert "ROUTED-CLOUD" in json.dumps(body)
 
 
 def test_simple_prompt_routes_local(router_key: str, tmp_path: Path) -> None:
