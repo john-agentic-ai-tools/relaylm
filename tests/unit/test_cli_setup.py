@@ -208,3 +208,17 @@ def test_providers_add_recreates_router_so_new_key_applies() -> None:
         "complexity_router_config"
     ]["tiers"]
     assert tiers["COMPLEX"] == "anthropic"
+
+def test_setup_explains_why_container_exited() -> None:
+    manager = _manager()
+    manager.wait_until_ready.return_value = False
+    with (
+        patch("relaylm.container.runtime.container_status", return_value="exited"),
+        patch(
+            "relaylm.container.runtime.container_logs",
+            return_value="OSError: You are trying to access a gated repo.\n",
+        ),
+    ):
+        result, _ = _run(["--models", "Qwen/Qwen3-0.6B"], manager)
+    assert result.exit_code == 1
+    assert "gated model" in result.output

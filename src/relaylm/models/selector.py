@@ -8,12 +8,18 @@ from collections.abc import Callable
 from typing import Any
 
 from relaylm.hardware.detector import HardwareProfile
-from relaylm.models.registry import REGISTRY, ModelSpec, find, heuristic_spec
+from relaylm.models.registry import (
+    REGISTRY,
+    ModelSpec,
+    find,
+    heuristic_spec,
+    tool_parser,
+)
 
 # Cover for short-term VRAM fluctuations between measurement and launch.
 SAFETY_MARGIN = 0.90
-# A model isn't useful as a chat/agent backend below this context length.
-MIN_CONTEXT_TOKENS = 2048
+# Coding agents need this much: OpenCode's prompt and tools alone exceed 8k.
+MIN_CONTEXT_TOKENS = 16384
 
 
 def select_model(
@@ -25,6 +31,8 @@ def select_model(
 ) -> ModelSpec | None:
     """Return the largest available registry model that fits, or None.
 
+    Only models vLLM can make tool calls with qualify: agents need them.
+
     `is_available` is only asked about models that fit, so the (network)
     access check runs for as few models as possible.
     """
@@ -35,7 +43,7 @@ def select_model(
     budget_gb = free_vram_gb * safety_margin
     candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
     for spec in candidates:
-        if spec.min_ram_gb > hardware.ram_gb:
+        if spec.min_ram_gb > hardware.ram_gb or tool_parser(spec.name) is None:
             continue
         if spec.min_runtime_gb(min_context) <= budget_gb and is_available(spec):
             return spec

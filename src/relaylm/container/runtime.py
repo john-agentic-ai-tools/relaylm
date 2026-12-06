@@ -195,11 +195,10 @@ def container_status(runtime: str, container_id: str) -> str:
         return "unknown"
 
 
-def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
-    """Return the last non-empty log line from the container, or `""`.
+def container_logs(runtime: str, container_id: str, lines: int) -> str:
+    """Return the last `lines` lines of container output, or `""` on any error.
 
-    Best-effort: any error returns an empty string. vLLM writes startup
-    chatter to stderr, so we merge it with stdout via `stderr=STDOUT`.
+    vLLM writes startup chatter to stderr, so it is merged with stdout.
     """
     try:
         result = subprocess.run(
@@ -209,15 +208,17 @@ def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
             text=True,
             timeout=5,
         )
-        if result.returncode != 0:
-            return ""
-        for raw in reversed(result.stdout.splitlines()):
-            line = raw.strip()
-            if line:
-                return line
-        return ""
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
+    """Return the last non-empty log line from the container, or `""`."""
+    for raw in reversed(container_logs(runtime, container_id, lines).splitlines()):
+        if raw.strip():
+            return raw.strip()
+    return ""
 
 
 def stop_container(runtime: str, container_id: str) -> subprocess.CompletedProcess[str]:

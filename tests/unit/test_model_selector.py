@@ -43,6 +43,12 @@ class TestSelectModel:
         assert fallback.name != best.name
         assert fallback.params_b <= best.params_b
 
+    def test_skips_models_without_tool_calling(self) -> None:
+        # 8 GB card shared with another app: gemma-3-1b fits but can't call tools.
+        hp = _hardware(free_vram=4.9, total_vram=8.0, ram=32.0)
+        chosen = select_model(hp)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-0.6B"
+
     def test_returns_none_when_no_gpu(self) -> None:
         hp = HardwareProfile(ram_gb=16.0, cpu_cores=8)
         assert select_model(hp) is None

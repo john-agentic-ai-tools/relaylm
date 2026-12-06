@@ -332,7 +332,7 @@ def setup(
         if total_vram_gb > 0:
             typer.echo(
                 f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
-                f"({int(resolved.util * 100)}% of {total_vram_gb:.1f} GB total, "
+                f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
                 f"{free_vram_gb:.1f} GB free)"
             )
             typer.echo(
@@ -351,7 +351,8 @@ def setup(
     else:
         typer.echo(f"vLLM container started: {container_id}")
 
-    from relaylm.container.runtime import container_status
+    from relaylm.container.runtime import container_logs, container_status
+    from relaylm.container.vllm import explain_startup_failure
 
     typer.echo(
         "Waiting for vLLM to load models (this can take 5-15 minutes on first run)..."
@@ -368,9 +369,15 @@ def setup(
     if not ready:
         status = container_status(rt, container_id)
         if status in ("exited", "dead"):
+            # A Python traceback runs ~50 lines; 80 keeps the root cause.
+            advice = explain_startup_failure(
+                container_logs(rt, container_id, 80),
+                selected_specs[0].name,
+                bool(hf_token),
+            )
             typer.echo(
-                f"vLLM container exited during startup (status: {status}). "
-                f"Check logs: `{rt} logs {container_id}`",
+                f"vLLM container exited during startup (status: {status}).\n"
+                f"{advice}\nFull logs: `{rt} logs {container_id}`",
                 err=True,
             )
         else:
