@@ -36,3 +36,11 @@ class RevertResult(BaseModel):
     success: bool
     backup_timestamp: str | None = None
     message: str = ""
+
+
+class AgentConfigResult(BaseModel):
+    agent: str
+    status: str  # "written", "unchanged" or "manual" (file has comments)
+    path: Path
+    backup: Path | None = None
+    snippet: str = ""

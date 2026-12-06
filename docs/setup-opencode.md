@@ -106,10 +106,19 @@ see Troubleshooting.
 
 ## 5. Point OpenCode at the router
 
-Open your OpenCode config. On Linux and macOS it is
-`~/.config/opencode/opencode.jsonc`; on Windows it is
-`%USERPROFILE%\.config\opencode\opencode.jsonc`. Add the `relaylm`
-provider and make it the default model:
+`relaylm setup` already did this. It added a `relaylm` provider to your
+OpenCode config: `~/.config/opencode/opencode.json` (or `opencode.jsonc`)
+on Linux and macOS, `%USERPROFILE%\.config\opencode\` on Windows. It
+printed `OpenCode: added provider relaylm (<path>)`. Your default model is
+unchanged. To make RelayLM the default, run:
+
+```bash
+relaylm autoconfig --set-default
+```
+
+If your config file has comments, setup leaves it alone, because
+rewriting it would delete them. It prints the block to add instead. Add it
+by hand; it looks like this:
 
 ```jsonc
 {

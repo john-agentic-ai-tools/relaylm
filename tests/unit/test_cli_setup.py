@@ -47,6 +47,7 @@ def _run(
     access: str | Callable[[str, str | None], str] = "ok",
     router: MagicMock | None = None,
     connect: MagicMock | None = None,
+    autoconfig: MagicMock | None = None,
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
     router = router or _router()
@@ -60,7 +61,7 @@ def _run(
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
         patch(
             "relaylm.agents.detector.run_autoconfig",
-            return_value=MagicMock(summary="agents"),
+            autoconfig or MagicMock(return_value=MagicMock(summary="agents")),
         ),
     ):
         result = runner.invoke(app, ["setup", "--yes", *args])
@@ -99,6 +100,19 @@ def test_setup_router_none_removes_router_and_uses_vllm() -> None:
     router.remove.assert_called_once()
     assert load_config()["router"]["port"] == 9000
     assert "Router ready at http://127.0.0.1:9000/v1" in result.output
+
+
+def test_autoconfig_runs_after_router_config_is_saved() -> None:
+    seen: list[int] = []
+
+    def _autoconfig() -> MagicMock:
+        seen.append(load_config()["router"]["port"])
+        return MagicMock(summary="agents")
+
+    autoconfig = MagicMock(side_effect=_autoconfig)
+    result, _ = _run(["--router-port", "4123"], _manager(), autoconfig=autoconfig)
+    assert result.exit_code == 0, result.output
+    assert seen == [4123]
 
 
 def test_setup_rejects_unknown_router() -> None:
@@ -222,3 +236,17 @@ def test_setup_explains_why_container_exited() -> None:
         result, _ = _run(["--models", "Qwen/Qwen3-0.6B"], manager)
     assert result.exit_code == 1
     assert "gated model" in result.output
+
+
+def test_router_none_removes_claude_code_env(tmp_path) -> None:
+    import json
+
+    from relaylm.agents import claude_code
+
+    settings = tmp_path / "settings.json"
+    env = claude_code.env_block("http://127.0.0.1:4000/v1", "sk-k")
+    settings.write_text(json.dumps({"env": {**env, "FOO": "1"}}))
+    save_config({"agents": {"claude-code": {"config_file": str(settings)}}})
+    result, _ = _run(["--router", "none"], _manager())
+    assert result.exit_code == 0, result.output
+    assert json.loads(settings.read_text()) == {"env": {"FOO": "1"}}

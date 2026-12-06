@@ -12,6 +12,8 @@ relaylm autoconfig [OPTIONS]
 |--------|------|---------|-------------|
 | `--dry-run` | `bool` | `False` | Scan and report what would change without writing anything |
 | `--yes` / `--non-interactive` | `bool` | `False` | Skip confirmation prompt, apply changes immediately |
+| `--claude-code` | `bool` | `False` | Also write the router `env` keys into Claude Code's `~/.claude/settings.json` |
+| `--set-default` | `bool` | `False` | Make `relaylm/relaylm-auto` OpenCode's default model |
 
 ## Exit Codes
 
