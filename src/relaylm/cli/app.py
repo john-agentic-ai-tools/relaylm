@@ -45,10 +45,10 @@ def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
     from relaylm.router.litellm import LiteLLMManager, router_inputs
 
     mgr = LiteLLMManager(rt, port=router_port)
-    litellm_config, env = router_inputs(local_model, load_config())
     try:
+        litellm_config, env = router_inputs(local_model, load_config())
         container_id, reused = mgr.reconcile(litellm_config, env)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         return None
     if not reused and not mgr.wait_until_ready(container_id):

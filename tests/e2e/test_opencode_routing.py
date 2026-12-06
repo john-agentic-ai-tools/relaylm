@@ -1,0 +1,175 @@
+"""End-to-end: real OpenCode -> real LiteLLM router -> fake backends.
+
+Checks that the provider config from docs/guide.md works with the installed
+OpenCode, and that the router sends simple prompts to the local model and
+complex ones to the cloud provider. Both upstreams are one stub container
+(tests/e2e/stub_backend.py) whose reply names the backend it was reached as,
+so no GPU or cloud key is needed.
+
+Opt-in, needs docker and opencode on PATH:
+    RELAYLM_E2E=1 pytest tests/e2e -v
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from relaylm.config.loader import load_config, save_config
+from relaylm.container.runtime import ensure_network, list_managed_containers
+from relaylm.providers.manager import ProviderManager
+from relaylm.router import litellm
+from relaylm.router.policy import DEFAULT_COMPLEX_KEYWORDS
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(
+        os.environ.get("RELAYLM_E2E") != "1", reason="set RELAYLM_E2E=1 to run"
+    ),
+]
+
+RT = "docker"
+PORT = 4011  # not the default 4000, so a real router's port stays free
+NET = "relaylm-e2e"  # own network: a real vLLM on "relaylm" is never touched
+STUB_IMAGE = "python:3.12-alpine"
+STUB = Path(__file__).with_name("stub_backend.py")
+
+SIMPLE = "Reply with the single word hello."
+CUSTOM_WORD = "flibbertigibbet"  # user-added keyword, not in the defaults
+COMPLEX = (
+    "Design a lock-free concurrent hash map in Rust. Prove step by step that "
+    "every operation is linearizable, analyze the amortized time complexity "
+    "of resizing, and compare the trade-offs against a sharded mutex design. "
+    "Then write the full implementation with unit tests."
+)
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [RT, *args], capture_output=True, text=True, timeout=600, check=False
+    )
+
+
+@pytest.fixture(scope="module")
+def router_key() -> Iterator[str]:
+    if shutil.which(RT) is None or shutil.which("opencode") is None:
+        pytest.skip("needs docker and opencode on PATH")
+    if list_managed_containers(RT, label="relaylm.managed=router"):
+        pytest.skip("a RelayLM router container exists; this test would replace it")
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(litellm, "NETWORK", NET)
+    ensure_network(RT, NET)
+    stub = _docker(
+        "run", "-d", "--label", "relaylm.e2e=true",
+        "--network", NET,
+        "--network-alias", litellm.VLLM_ALIAS,
+        "--network-alias", "relaylm-cloud-stub",
+        "-v", f"{STUB}:/stub.py:ro",
+        STUB_IMAGE, "python", "/stub.py",
+    )  # fmt: skip
+    assert stub.returncode == 0, stub.stderr
+    stub_id = stub.stdout.strip()
+
+    ProviderManager().add_provider(
+        "openai",
+        "sk-fake",
+        base_url="http://relaylm-cloud-stub:8000/v1",
+        model="stub-cloud",
+    )
+    config = load_config()
+    config["routing"] = {"complex_keywords": [*DEFAULT_COMPLEX_KEYWORDS, CUSTOM_WORD]}
+    save_config(config)
+    cfg, env = litellm.router_inputs("stub-local", load_config())
+    mgr = litellm.LiteLLMManager(RT, port=PORT)
+    try:
+        cid, _ = mgr.reconcile(cfg, env)
+        assert mgr.wait_until_ready(cid), _docker("logs", cid).stderr[-3000:]
+        yield env["LITELLM_MASTER_KEY"]
+    finally:
+        mgr.remove()
+        _docker("rm", "-f", stub_id)
+        _docker("network", "rm", NET)
+        mp.undo()
+
+
+def _opencode(prompt: str, key: str, workdir: Path) -> str:
+    # Same provider shape docs/guide.md tells users to write.
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "relaylm": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "RelayLM",
+                "options": {
+                    "baseURL": f"http://127.0.0.1:{PORT}/v1",
+                    "apiKey": key,
+                },
+                "models": {litellm.AUTO_MODEL: {"name": "RelayLM auto"}},
+            }
+        },
+    }
+    config_path = workdir / "opencode.json"
+    config_path.write_text(json.dumps(config))
+    opencode = shutil.which("opencode")
+    assert opencode is not None
+    result = subprocess.run(
+        [
+            opencode,
+            "run",
+            "--standalone",
+            "--archived",
+            "--title",
+            "relaylm-e2e",
+            "-m",
+            f"relaylm/{litellm.AUTO_MODEL}",
+            prompt,
+        ],  # fmt: skip
+        cwd=workdir,
+        env={**os.environ, "OPENCODE_CONFIG": str(config_path)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+        check=False,
+    )
+    return result.stdout + result.stderr
+
+
+def test_router_rejects_requests_without_key(router_key: str) -> None:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/v1/chat/completions",
+        data=json.dumps(
+            {
+                "model": litellm.AUTO_MODEL,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(req, timeout=30)
+    assert err.value.code in (401, 403)
+
+
+def test_simple_prompt_routes_local(router_key: str, tmp_path: Path) -> None:
+    out = _opencode(SIMPLE, router_key, tmp_path)
+    assert "ROUTED-LOCAL" in out, out[-3000:]
+    assert "ROUTED-CLOUD" not in out, out[-3000:]
+
+
+def test_complex_prompt_routes_cloud(router_key: str, tmp_path: Path) -> None:
+    out = _opencode(COMPLEX, router_key, tmp_path)
+    assert "ROUTED-CLOUD" in out, out[-3000:]
+
+
+def test_user_configured_keyword_routes_cloud(router_key: str, tmp_path: Path) -> None:
+    out = _opencode(f"Say the word {CUSTOM_WORD} back to me.", router_key, tmp_path)
+    assert "ROUTED-CLOUD" in out, out[-3000:]

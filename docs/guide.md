@@ -428,6 +428,11 @@ extra model call) and picks a tier:
 | Simple, medium | Local vLLM model |
 | Complex, reasoning | First cloud provider in `fallback.order` (local if none) |
 
+Prompts that contain a "complex" keyword (such as `refactor`, `migrate`,
+`root cause`, `race condition`) always go to the cloud provider. You can
+change the list in `config.yml`; see
+[Routing Keywords](config.md#routing-keywords).
+
 The router serves these model names:
 
 - `relaylm-auto`: automatic routing (use this in your agent)
@@ -460,6 +465,9 @@ This scans for Claude Code (`~/.claude/settings.json` or `claude` on PATH) and O
 If no supported agents are detected, the command lists Claude Code and OpenCode as the currently supported tools and exits without changing anything.
 
 ### Pointing your agent at the local router
+
+Step-by-step guides: [OpenCode](setup-opencode.md) and
+[Claude Code with Anthropic](setup-claude-code.md).
 
 After autoconfig, point each agent at the router endpoint printed by `relaylm setup` (default `http://127.0.0.1:4000/v1`, or `http://127.0.0.1:8000/v1` with `--router none`). Use model `relaylm-auto` with the router, or the served model id without it:
 

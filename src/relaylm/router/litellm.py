@@ -24,6 +24,7 @@ from relaylm.container.runtime import (
 from relaylm.container.vllm import CONFIG_LABEL, CONTAINER_PORT, MANAGED_LABEL
 from relaylm.providers.keychain import get_key, store_key
 from relaylm.providers.manager import DEFAULT_MODELS, DEFAULT_URLS
+from relaylm.router.policy import complex_keywords
 
 ROUTERS = ("litellm", "none")
 # Pinned: the auto-router config keys are still beta upstream (since v1.94).
@@ -39,7 +40,10 @@ _MASTER_KEY_SERVICE = "relaylm-router"
 
 
 def build_litellm_config(
-    local_model: str, providers: dict[str, dict[str, Any]], order: list[str]
+    local_model: str,
+    providers: dict[str, dict[str, Any]],
+    order: list[str],
+    keywords: list[str] | None = None,
 ) -> dict[str, Any]:
     """LiteLLM proxy config. `providers` holds only those with a usable key."""
     model_list: list[dict[str, Any]] = [
@@ -67,19 +71,24 @@ def build_litellm_config(
         cloud = cloud or name
 
     hard = cloud or "local"
+    router_config: dict[str, Any] = {
+        "tiers": {
+            "SIMPLE": "local",
+            "MEDIUM": "local",
+            "COMPLEX": hard,
+            "REASONING": hard,
+        }
+    }
+    if cloud and keywords:
+        router_config["keyword_tier_rules"] = [
+            {"tier": "COMPLEX", "keywords": keywords}
+        ]
     model_list.append(
         {
             "model_name": AUTO_MODEL,
             "litellm_params": {
                 "model": "auto_router/complexity_router",
-                "complexity_router_config": {
-                    "tiers": {
-                        "SIMPLE": "local",
-                        "MEDIUM": "local",
-                        "COMPLEX": hard,
-                        "REASONING": hard,
-                    }
-                },
+                "complexity_router_config": router_config,
                 "complexity_router_default_model": "local",
             },
         }
@@ -115,7 +124,8 @@ def router_inputs(
         usable[name] = cfg
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])
-    return build_litellm_config(local_model, usable, order), env
+    keywords = complex_keywords(config)
+    return build_litellm_config(local_model, usable, order, keywords), env
 
 
 def config_signature(config_text: str, image: str, port: int) -> str:

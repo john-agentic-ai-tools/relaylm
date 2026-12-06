@@ -5,6 +5,7 @@ import yaml
 
 from relaylm.providers.keychain import store_key
 from relaylm.router import litellm
+from relaylm.router.policy import complex_keywords
 
 
 def _tiers(cfg: dict) -> dict:
@@ -148,3 +149,46 @@ class TestReconcile:
         ):
             with pytest.raises(RuntimeError, match="port in use"):
                 mgr.reconcile(self.CFG, {})
+
+
+class TestRoutingPolicy:
+    CLOUD = {"openai": {"base_url": "https://api.openai.com/v1"}}
+
+    def _rules(self, cfg: dict) -> list | None:
+        auto = cfg["model_list"][-1]["litellm_params"]["complexity_router_config"]
+        return auto.get("keyword_tier_rules")
+
+    def test_defaults_apply_when_unset(self) -> None:
+        keywords = complex_keywords({})
+        assert "refactor" in keywords
+        cfg = litellm.build_litellm_config("m", self.CLOUD, [], keywords)
+        assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": keywords}]
+
+    def test_user_list_replaces_defaults(self) -> None:
+        config = {"routing": {"complex_keywords": [" banana ", "", "kiwi"]}}
+        assert complex_keywords(config) == ["banana", "kiwi"]
+
+    def test_empty_list_disables_rule(self) -> None:
+        keywords = complex_keywords({"routing": {"complex_keywords": []}})
+        assert keywords == []
+        cfg = litellm.build_litellm_config("m", self.CLOUD, [], keywords)
+        assert self._rules(cfg) is None
+
+    def test_no_rule_without_cloud_provider(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, [], ["refactor"])
+        assert self._rules(cfg) is None
+
+    def test_bad_type_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="routing.complex_keywords"):
+            complex_keywords({"routing": {"complex_keywords": "refactor"}})
+
+    def test_router_inputs_reads_user_keywords(self) -> None:
+        store_key("relaylm-openai", "sk-o")
+        config = {
+            "providers": {
+                "openai": {"enabled": True, "keychain_service": "relaylm-openai"}
+            },
+            "routing": {"complex_keywords": ["banana"]},
+        }
+        cfg, _ = litellm.router_inputs("m", config)
+        assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": ["banana"]}]

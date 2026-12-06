@@ -74,6 +74,8 @@ breakdown it computed for vLLM — see [Auto-Sizing](docs/guide.md#auto-sizing).
 ## Next Steps
 
 - [User Guide](docs/guide.md) — Detailed installation and configuration instructions
+- [OpenCode setup](docs/setup-opencode.md) — OpenCode with free cloud models
+- [Claude Code setup](docs/setup-claude-code.md) — Claude Code with the Anthropic API
 - [Provider Configuration](docs/guide.md#provider-configuration) — Add Anthropic or OpenAI as cloud fallback
 - [Agent Setup](docs/guide.md#agent-configuration) — Auto-configure Claude Code and OpenCode
 - [Contributing](CONTRIBUTING.md) — Development workflow and how to contribute
