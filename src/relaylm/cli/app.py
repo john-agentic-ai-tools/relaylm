@@ -39,6 +39,27 @@ _PROGRESS_THROTTLE_SECONDS = 5.0
 _WAIT_LOG_MAX_CHARS = 90
 
 
+def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
+    """Start or refresh the LiteLLM router; return its URL, or None on failure."""
+    from relaylm.config.loader import load_config
+    from relaylm.router.litellm import LiteLLMManager, router_inputs
+
+    mgr = LiteLLMManager(rt, port=router_port)
+    try:
+        litellm_config, env = router_inputs(local_model, load_config())
+        container_id, reused = mgr.reconcile(litellm_config, env)
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        return None
+    if not reused and not mgr.wait_until_ready(container_id):
+        typer.echo(
+            f"Router did not become ready. Check `{rt} logs {container_id}`.",
+            err=True,
+        )
+        return None
+    return mgr.endpoint_url
+
+
 providers_app = typer.Typer(help="Manage external AI providers")
 config_app = typer.Typer(help="Manage RelayLM configuration")
 app.add_typer(providers_app, name="providers")
@@ -59,7 +80,13 @@ def setup(
     runtime: str | None = typer.Option(
         None, "--runtime", help="Force container runtime: podman or docker"
     ),
-    port: int = typer.Option(8000, "--port", help="Router port"),
+    port: int = typer.Option(8000, "--port", help="vLLM port"),
+    router: str = typer.Option(
+        "litellm",
+        "--router",
+        help="Prompt router: litellm (default) or none (agents talk to vLLM).",
+    ),
+    router_port: int = typer.Option(4000, "--router-port", help="Prompt router port"),
     max_model_len: int | None = typer.Option(
         None,
         "--max-model-len",
@@ -91,6 +118,14 @@ def setup(
         validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
+    from relaylm.router.litellm import ROUTERS
+
+    if router not in ROUTERS:
+        typer.echo(
+            f"Error: --router must be one of {', '.join(ROUTERS)}, got '{router}'",
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     on_wsl2 = is_wsl2()
     if on_wsl2:
@@ -347,16 +382,35 @@ def setup(
             )
         else:
             typer.echo(
-                f"Router did not become ready within 15 minutes. "
+                f"vLLM did not become ready within 15 minutes. "
                 f"Check container logs: `{rt} logs {container_id}`",
                 err=True,
             )
         raise typer.Exit(code=1)
     ready_elapsed = int(time.monotonic() - ready_start)
     typer.echo(
-        f"Router ready at {manager.endpoint_url} "
+        f"vLLM ready at {manager.endpoint_url} "
         f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
     )
+
+    from relaylm.container.runtime import connect_network, ensure_network
+    from relaylm.router.litellm import NETWORK, VLLM_ALIAS, LiteLLMManager
+
+    endpoint = manager.endpoint_url
+    if router == "none":
+        LiteLLMManager(rt, port=router_port).remove()
+    else:
+        try:
+            ensure_network(rt, NETWORK)
+            connect_network(rt, NETWORK, container_id, VLLM_ALIAS)
+        except RuntimeError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo("Starting prompt router (LiteLLM)...")
+        router_url = _start_router(rt, router_port, selected_specs[0].name)
+        if router_url is None:
+            raise typer.Exit(code=1)
+        endpoint = router_url
 
     from relaylm.agents.detector import run_autoconfig
 
@@ -369,11 +423,26 @@ def setup(
     config["container_runtime"] = rt
     config["models"] = [spec_to_config_entry(s) for s in selected_specs]
     config.setdefault("fallback", {"order": ["local"], "timeout_seconds": 30})
-    config["router"] = {"host": "127.0.0.1", "port": port}
+    config["router"] = {
+        "type": router,
+        "host": "127.0.0.1",
+        "port": port if router == "none" else router_port,
+        "vllm_port": port,
+    }
     save_config(config)
 
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
-    typer.echo(f"Setup complete! Router ready at {manager.endpoint_url}")
+    typer.echo(f"Setup complete! Router ready at {endpoint}")
+    if router != "none":
+        from relaylm.router.litellm import AUTO_MODEL, master_key
+
+        typer.echo(
+            f"Use model '{AUTO_MODEL}' for automatic routing ('local' or a "
+            "provider name to pin one).\n"
+            f"API key for the router: {master_key()}\n"
+            f"Claude Code: ANTHROPIC_BASE_URL={endpoint.removesuffix('/v1')} "
+            f"ANTHROPIC_AUTH_TOKEN=<API key> ANTHROPIC_MODEL={AUTO_MODEL}"
+        )
 
 
 @providers_app.command()
@@ -383,6 +452,9 @@ def add(
         None, "--key", help="API key (prompts securely if omitted)"
     ),
     base_url: str | None = typer.Option(None, "--base-url", help="API base URL"),
+    model: str | None = typer.Option(
+        None, "--model", help="Cloud model for hard prompts (default per provider)"
+    ),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation"),
 ) -> None:
     """Configure a new external AI provider."""
@@ -404,8 +476,28 @@ def add(
         )
         raise typer.Exit(code=2)
 
-    ProviderManager().add_provider(name, resolved_key, base_url)
+    ProviderManager().add_provider(name, resolved_key, base_url, model)
     typer.echo(f"Provider '{name}' configured.")
+
+    from relaylm.config.loader import load_config
+
+    config = load_config()
+    router_cfg = config.get("router", {})
+    models = config.get("models", [])
+    if router_cfg.get("type") == "litellm" and models:
+        from relaylm.router.litellm import LiteLLMManager
+
+        typer.echo("Updating prompt router...")
+        rt = config.get("container_runtime", "docker")
+        router_port = router_cfg.get("port", 4000)
+        # Keys are not in the reuse signature, so a rotated key needs a new
+        # container.
+        LiteLLMManager(rt, port=router_port).remove()
+        url = _start_router(rt, router_port, models[0]["name"])
+        if url is None:
+            typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(f"Router updated at {url}")
 
 
 @providers_app.command()

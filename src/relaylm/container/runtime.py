@@ -57,8 +57,11 @@ def run_container(
     env: dict[str, str] | None = None,
     extra_args: list[str] | None = None,
     labels: dict[str, str] | None = None,
+    network: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [runtime, "run", "-d", "--ipc=host"]
+    if network:
+        cmd.extend(["--network", network])
     if ports:
         for host_port, container_port in ports.items():
             # Loopback only: vLLM has no auth, so never expose it to the LAN.
@@ -228,3 +231,20 @@ def remove_container(
 ) -> subprocess.CompletedProcess[str]:
     cmd = [runtime, "rm", "-f", container_id]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+
+def _run_idempotent(cmd: list[str]) -> None:
+    # Re-runs hit "already exists" / "already connected": that is success.
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if result.returncode != 0 and "already" not in result.stderr.lower():
+        raise RuntimeError(f"`{' '.join(cmd)}` failed: {result.stderr.strip()}")
+
+
+def ensure_network(runtime: str, name: str) -> None:
+    _run_idempotent([runtime, "network", "create", name])
+
+
+def connect_network(runtime: str, name: str, container_id: str, alias: str) -> None:
+    _run_idempotent(
+        [runtime, "network", "connect", "--alias", alias, name, container_id]
+    )

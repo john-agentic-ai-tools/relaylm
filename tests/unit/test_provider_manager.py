@@ -26,6 +26,16 @@ class TestProviderManager:
         assert result["name"] == "openai"
         assert result["status"] == "configured"
 
+    def test_add_provider_stores_default_model(self) -> None:
+        mgr = ProviderManager()
+        mgr.add_provider("anthropic", "sk-ant")
+        assert mgr.config["providers"]["anthropic"]["model"] == "claude-sonnet-5-5"
+
+    def test_add_provider_model_override(self) -> None:
+        mgr = ProviderManager()
+        mgr.add_provider("openai", "sk-oai", model="gpt-custom")
+        assert mgr.config["providers"]["openai"]["model"] == "gpt-custom"
+
     def test_add_provider_stores_key(self) -> None:
         mgr = ProviderManager()
         mgr.add_provider("anthropic", "sk-anthropic-test")

@@ -68,3 +68,4 @@ files = "src"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+markers = ["e2e: needs docker and opencode; opt-in with RELAYLM_E2E=1"]

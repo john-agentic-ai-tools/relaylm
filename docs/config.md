@@ -26,13 +26,16 @@ fallback:
     - anthropic
   timeout_seconds: 30
 router:
+  type: litellm
   host: 127.0.0.1
-  port: 8000
+  port: 4000
+  vllm_port: 8000
 providers:
   anthropic:
     enabled: true
     base_url: https://api.anthropic.com/v1
     keychain_service: relaylm-anthropic
+    model: claude-sonnet-5-5
 ```
 
 ### Field Descriptions
@@ -48,12 +51,44 @@ providers:
 | `models[].args` | object | no | Additional vLLM arguments |
 | `fallback.order` | array | no | Provider fallback priority |
 | `fallback.timeout_seconds` | int | no | Fallback request timeout |
+| `router.type` | string | no | Prompt router: `litellm` or `none` |
 | `router.host` | string | no | Router bind address |
-| `router.port` | int | no | Router port |
+| `router.port` | int | no | Port agents connect to (router, or vLLM when `type: none`) |
+| `router.vllm_port` | int | no | vLLM port |
 | `providers` | object | no | Configured external providers |
 | `providers.{name}.enabled` | bool | yes | Whether provider is active |
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
 | `providers.{name}.keychain_service` | string | yes | Keychain service name for API key |
+| `providers.{name}.model` | string | no | Cloud model that complex prompts are routed to |
+| `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
+
+### Routing Keywords
+
+The router scores each prompt locally, but its scoring keeps many hard
+coding tasks on the local model. RelayLM therefore sends any prompt that
+contains a "complex" keyword to the cloud. Matching ignores case; single
+words match whole words, phrases match anywhere. The built-in list is
+`refactor`, `migrate`, `migration`, `architecture`, `design a`,
+`root cause`, `race condition`, `deadlock`, `concurrency`, `concurrent`,
+`distributed`, `investigate`, `prove`, `memory leak`, `whole codebase`,
+`entire codebase`, `across the codebase`.
+
+To change it, set your own list. It replaces the built-in one:
+
+```yaml
+routing:
+  complex_keywords:
+    - refactor
+    - migrate
+    - kubernetes
+```
+
+Then re-run `relaylm setup` to apply. This setting belongs to RelayLM, not
+to LiteLLM, so it keeps working if RelayLM switches router.
+
+The generated router config lives at `~/.config/relaylm/router/litellm.yml`.
+It holds no API keys; keys reach the router container as environment
+variables.
 
 ## Example: Full Configuration with Multiple Providers
 
@@ -73,8 +108,10 @@ fallback:
     - openai
   timeout_seconds: 60
 router:
+  type: litellm
   host: 127.0.0.1
-  port: 8000
+  port: 4000
+  vllm_port: 8000
 providers:
   anthropic:
     enabled: true

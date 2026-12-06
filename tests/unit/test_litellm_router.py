@@ -1,0 +1,200 @@
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+
+from relaylm.providers.keychain import store_key
+from relaylm.router import litellm
+from relaylm.router.policy import complex_keywords
+
+
+def _tiers(cfg: dict) -> dict:
+    auto = next(m for m in cfg["model_list"] if m["model_name"] == litellm.AUTO_MODEL)
+    return auto["litellm_params"]["complexity_router_config"]["tiers"]
+
+
+class TestBuildConfig:
+    def test_no_provider_routes_everything_local(self) -> None:
+        cfg = litellm.build_litellm_config("Qwen/Qwen3-8B", {}, ["local"])
+        assert set(_tiers(cfg).values()) == {"local"}
+        local = cfg["model_list"][0]["litellm_params"]
+        assert local["model"] == "hosted_vllm/Qwen/Qwen3-8B"
+        assert local["api_base"] == "http://relaylm-vllm:8000/v1"
+
+    def test_hard_tiers_go_to_first_cloud_provider_in_order(self) -> None:
+        providers = {
+            "openai": {"base_url": "https://api.openai.com/v1"},
+            "anthropic": {"base_url": "https://api.anthropic.com/v1"},
+        }
+        cfg = litellm.build_litellm_config(
+            "m", providers, ["local", "anthropic", "openai"]
+        )
+        tiers = _tiers(cfg)
+        assert tiers["SIMPLE"] == tiers["MEDIUM"] == "local"
+        assert tiers["COMPLEX"] == tiers["REASONING"] == "anthropic"
+        names = [m["model_name"] for m in cfg["model_list"]]
+        assert names == ["local", "anthropic", "openai", "relaylm-auto"]
+
+    def test_anthropic_messages_use_chat_completions(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, [])
+        assert cfg["litellm_settings"] == {
+            "use_chat_completions_url_for_anthropic_messages": True
+        }
+
+    def test_default_base_url_omitted_custom_kept(self) -> None:
+        providers = {
+            "anthropic": {"base_url": "https://api.anthropic.com/v1"},
+            "openai": {"base_url": "https://proxy.example/v1", "model": "gpt-x"},
+        }
+        cfg = litellm.build_litellm_config("m", providers, [])
+        by_name = {m["model_name"]: m["litellm_params"] for m in cfg["model_list"]}
+        assert "api_base" not in by_name["anthropic"]
+        assert by_name["anthropic"]["model"] == "anthropic/claude-sonnet-5-5"
+        assert by_name["anthropic"]["api_key"] == "os.environ/ANTHROPIC_API_KEY"
+        assert by_name["openai"]["api_base"] == "https://proxy.example/v1"
+        assert by_name["openai"]["model"] == "openai/gpt-x"
+
+
+class TestRouterInputs:
+    def test_skips_providers_without_key_and_never_writes_key(self) -> None:
+        store_key("relaylm-anthropic", "sk-ant-secret")
+        config = {
+            "providers": {
+                "anthropic": {"enabled": True, "keychain_service": "relaylm-anthropic"},
+                "openai": {"enabled": True, "keychain_service": "relaylm-nokey"},
+            },
+            "fallback": {"order": ["local", "openai", "anthropic"]},
+        }
+        cfg, env = litellm.router_inputs("m", config)
+        assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+        assert "OPENAI_API_KEY" not in env
+        assert _tiers(cfg)["COMPLEX"] == "anthropic"
+        dumped = yaml.safe_dump(cfg)
+        assert "sk-ant-secret" not in dumped
+        assert env["LITELLM_MASTER_KEY"] not in dumped
+
+    def test_router_requires_stable_master_key(self) -> None:
+        cfg, env = litellm.router_inputs("m", {})
+        key = env["LITELLM_MASTER_KEY"]
+        assert key.startswith("sk-") and len(key) > 20
+        assert litellm.master_key() == key
+        assert cfg["general_settings"]["master_key"] == (
+            "os.environ/LITELLM_MASTER_KEY"
+        )
+
+
+class TestSignature:
+    def test_changes_with_config_not_with_keys(self) -> None:
+        a = litellm.config_signature("x", "img", 4000)
+        assert a == litellm.config_signature("x", "img", 4000)
+        assert a != litellm.config_signature("y", "img", 4000)
+        assert a != litellm.config_signature("x", "img", 4001)
+
+
+@pytest.fixture
+def mgr() -> litellm.LiteLLMManager:
+    return litellm.LiteLLMManager("docker")
+
+
+def _sig(cfg: dict) -> str:
+    text = yaml.safe_dump(cfg, sort_keys=True)
+    return litellm.config_signature(text, litellm.ROUTER_IMAGE, 4000)
+
+
+class TestReconcile:
+    CFG = {"model_list": []}
+
+    def test_reuses_running_match_and_removes_others(
+        self, mgr: litellm.LiteLLMManager
+    ) -> None:
+        rows = [("old", "exited", "zzz"), ("cur", "running", _sig(self.CFG))]
+        with (
+            patch.object(litellm, "list_managed_containers", return_value=rows),
+            patch.object(litellm, "remove_container") as rm,
+            patch.object(litellm, "run_container") as run,
+        ):
+            assert mgr.reconcile(self.CFG, {}) == ("cur", True)
+        rm.assert_called_once_with("docker", "old")
+        run.assert_not_called()
+
+    def test_recreates_on_mismatch_on_network_with_key_env(
+        self, mgr: litellm.LiteLLMManager
+    ) -> None:
+        done = MagicMock(returncode=0, stdout="new\n", stderr="")
+        with (
+            patch.object(
+                litellm,
+                "list_managed_containers",
+                return_value=[("cur", "running", "stale")],
+            ) as ls,
+            patch.object(litellm, "remove_container") as rm,
+            patch.object(litellm, "ensure_network") as net,
+            patch.object(litellm, "image_exists", return_value=True),
+            patch.object(litellm, "run_container", return_value=done) as run,
+        ):
+            assert mgr.reconcile(self.CFG, {"OPENAI_API_KEY": "k"}) == ("new", False)
+        assert ls.call_args.kwargs["label"] == "relaylm.managed=router"
+        rm.assert_called_once_with("docker", "cur")
+        net.assert_called_once_with("docker", "relaylm")
+        kw = run.call_args.kwargs
+        assert kw["network"] == "relaylm"
+        assert kw["env"] == {"OPENAI_API_KEY": "k"}
+        assert kw["ports"] == {4000: 4000}
+        assert kw["labels"]["relaylm.managed"] == "router"
+        assert litellm.CONFIG_FILE.read_text() == yaml.safe_dump(
+            self.CFG, sort_keys=True
+        )
+
+    def test_start_failure_raises(self, mgr: litellm.LiteLLMManager) -> None:
+        done = MagicMock(returncode=1, stdout="", stderr="port in use")
+        with (
+            patch.object(litellm, "list_managed_containers", return_value=[]),
+            patch.object(litellm, "ensure_network"),
+            patch.object(litellm, "image_exists", return_value=True),
+            patch.object(litellm, "run_container", return_value=done),
+        ):
+            with pytest.raises(RuntimeError, match="port in use"):
+                mgr.reconcile(self.CFG, {})
+
+
+class TestRoutingPolicy:
+    CLOUD = {"openai": {"base_url": "https://api.openai.com/v1"}}
+
+    def _rules(self, cfg: dict) -> list | None:
+        auto = cfg["model_list"][-1]["litellm_params"]["complexity_router_config"]
+        return auto.get("keyword_tier_rules")
+
+    def test_defaults_apply_when_unset(self) -> None:
+        keywords = complex_keywords({})
+        assert "refactor" in keywords
+        cfg = litellm.build_litellm_config("m", self.CLOUD, [], keywords)
+        assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": keywords}]
+
+    def test_user_list_replaces_defaults(self) -> None:
+        config = {"routing": {"complex_keywords": [" banana ", "", "kiwi"]}}
+        assert complex_keywords(config) == ["banana", "kiwi"]
+
+    def test_empty_list_disables_rule(self) -> None:
+        keywords = complex_keywords({"routing": {"complex_keywords": []}})
+        assert keywords == []
+        cfg = litellm.build_litellm_config("m", self.CLOUD, [], keywords)
+        assert self._rules(cfg) is None
+
+    def test_no_rule_without_cloud_provider(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, [], ["refactor"])
+        assert self._rules(cfg) is None
+
+    def test_bad_type_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="routing.complex_keywords"):
+            complex_keywords({"routing": {"complex_keywords": "refactor"}})
+
+    def test_router_inputs_reads_user_keywords(self) -> None:
+        store_key("relaylm-openai", "sk-o")
+        config = {
+            "providers": {
+                "openai": {"enabled": True, "keychain_service": "relaylm-openai"}
+            },
+            "routing": {"complex_keywords": ["banana"]},
+        }
+        cfg, _ = litellm.router_inputs("m", config)
+        assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": ["banana"]}]

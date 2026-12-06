@@ -60,9 +60,13 @@ This will:
 1. Detect your hardware (RAM, CPU cores, GPU)
 2. Select models appropriate for your system
 3. Pull and start a vLLM container with the selected models
-4. Save configuration to `~/.config/relaylm/config.yml`
+4. Start a prompt router (LiteLLM) in front of it
+5. Save configuration to `~/.config/relaylm/config.yml`
 
-After setup, your local AI router is available at `http://127.0.0.1:8000/v1`.
+After setup, your router is available at `http://127.0.0.1:4000/v1`. Send
+model `relaylm-auto`: simple prompts go to the local model, complex ones to
+your cloud provider (see [Prompt Routing](docs/guide.md#prompt-routing)).
+Pass `--router none` to skip the router and use vLLM directly on port 8000.
 
 On first run, RelayLM prints which model it selected and the memory
 breakdown it computed for vLLM — see [Auto-Sizing](docs/guide.md#auto-sizing).
@@ -70,6 +74,8 @@ breakdown it computed for vLLM — see [Auto-Sizing](docs/guide.md#auto-sizing).
 ## Next Steps
 
 - [User Guide](docs/guide.md) — Detailed installation and configuration instructions
+- [OpenCode setup](docs/setup-opencode.md) — OpenCode with free cloud models
+- [Claude Code setup](docs/setup-claude-code.md) — Claude Code with the Anthropic API
 - [Provider Configuration](docs/guide.md#provider-configuration) — Add Anthropic or OpenAI as cloud fallback
 - [Agent Setup](docs/guide.md#agent-configuration) — Auto-configure Claude Code and OpenCode
 - [Contributing](CONTRIBUTING.md) — Development workflow and how to contribute

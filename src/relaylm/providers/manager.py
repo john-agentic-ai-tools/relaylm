@@ -9,6 +9,11 @@ DEFAULT_URLS = {
     "anthropic": "https://api.anthropic.com/v1",
     "openai": "https://api.openai.com/v1",
 }
+# Cloud model the router sends hard prompts to; override with --model.
+DEFAULT_MODELS = {
+    "anthropic": "claude-sonnet-5-5",
+    "openai": "gpt-5.6-sol",
+}
 
 
 class ProviderManager:
@@ -37,6 +42,7 @@ class ProviderManager:
         name: str,
         api_key: str,
         base_url: str | None = None,
+        model: str | None = None,
     ) -> dict[str, str]:
         if name not in SUPPORTED_PROVIDERS:
             raise ValueError(
@@ -53,6 +59,7 @@ class ProviderManager:
             "enabled": True,
             "base_url": base_url or DEFAULT_URLS[name],
             "keychain_service": keychain_service,
+            "model": model or DEFAULT_MODELS[name],
         }
 
         fallback = self.config.setdefault(
