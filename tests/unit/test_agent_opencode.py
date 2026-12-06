@@ -13,6 +13,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr("relaylm.agents.detector._wsl2_windows_home", lambda: None)
     monkeypatch.setattr("relaylm.config.backup.BACKUP_DIR", tmp_path / "backups")
     return tmp_path
 
@@ -100,3 +101,31 @@ def test_config_path_respects_xdg(home, monkeypatch):
 )
 def test_has_comments(text, expected):
     assert has_comments(text) is expected
+
+
+class TestWsl2:
+    @pytest.fixture
+    def win_home(self, home, monkeypatch):
+        win = home / "win"
+        win.mkdir()
+        monkeypatch.setattr("relaylm.agents.detector._wsl2_windows_home", lambda: win)
+        monkeypatch.setattr("relaylm.agents.jsonfile.shutil.which", lambda _: None)
+        return win
+
+    def test_no_windows_install_uses_linux_path(self, home, win_home):
+        assert opencode.config_path() == _cfg(home) / "opencode.json"
+
+    def test_windows_only_install_uses_windows_path(self, win_home):
+        (win_home / ".config" / "opencode").mkdir(parents=True)
+        assert opencode.config_path() == win_home / ".config/opencode/opencode.json"
+
+    def test_windows_npm_shim_counts_as_install(self, win_home):
+        npm = win_home / "AppData" / "Roaming" / "npm"
+        npm.mkdir(parents=True)
+        (npm / "opencode.cmd").write_text("")
+        assert opencode.config_path() == win_home / ".config/opencode/opencode.json"
+
+    def test_linux_install_wins(self, home, win_home):
+        (win_home / ".config" / "opencode").mkdir(parents=True)
+        _cfg(home).mkdir(parents=True)
+        assert opencode.config_path() == _cfg(home) / "opencode.json"

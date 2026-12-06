@@ -20,7 +20,7 @@ ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", *MODEL_KEYS)
 
 def settings_path() -> Path:
     base = Path.home() / ".claude"
-    win_home = jsonfile.wsl_windows_home("claude", base)
+    win_home = jsonfile.wsl_windows_home("claude", ".claude")
     return (win_home / ".claude" if win_home else base) / "settings.json"
 
 

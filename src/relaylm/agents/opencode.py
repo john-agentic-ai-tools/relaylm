@@ -19,7 +19,7 @@ def config_path() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = (Path(xdg) if xdg else Path.home() / ".config") / "opencode"
     if not xdg:
-        win_home = jsonfile.wsl_windows_home("opencode", base)
+        win_home = jsonfile.wsl_windows_home("opencode", ".config/opencode")
         if win_home is not None:
             base = win_home / ".config" / "opencode"
     for name in ("opencode.jsonc", "opencode.json"):

@@ -87,6 +87,7 @@ def env(tmp_path, monkeypatch):
         "detect_agents",
         lambda: [CodingAgent(name="opencode", display_name="OpenCode", detected=True)],
     )
+    monkeypatch.setattr("relaylm.agents.detector._wsl2_windows_home", lambda: None)
     monkeypatch.setattr("relaylm.router.litellm.master_key", lambda: "sk-k")
     return tmp_path
 

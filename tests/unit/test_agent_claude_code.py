@@ -11,6 +11,7 @@ URL, KEY = "http://127.0.0.1:4000/v1", "sk-test"
 def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr("relaylm.agents.detector._wsl2_windows_home", lambda: None)
     monkeypatch.setattr("relaylm.config.backup.BACKUP_DIR", tmp_path / "backups")
     path = tmp_path / ".claude" / "settings.json"
     path.parent.mkdir()

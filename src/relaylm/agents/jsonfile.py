@@ -61,12 +61,24 @@ def write(path: Path, data: dict[str, Any], name: str) -> Path | None:
     return saved
 
 
-def wsl_windows_home(bin_name: str, local_dir: Path) -> Path | None:
+def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
     """Under WSL2, the Windows home when only the Windows install of
-    ``bin_name`` is present; else None."""
+    ``bin_name`` is present; else None. ``config_dir`` is relative to home."""
     from relaylm.agents.detector import _wsl2_windows_home  # detector imports us
 
     found = shutil.which(bin_name)
-    if local_dir.exists() or (found and not found.startswith("/mnt/")):
+    if (Path.home() / config_dir).exists() or (
+        found and not found.startswith("/mnt/")
+    ):
         return None
-    return _wsl2_windows_home()
+    win_home = _wsl2_windows_home()
+    if win_home is None:
+        return None
+    npm = win_home / "AppData" / "Roaming" / "npm"
+    windows_install = (
+        found
+        or (win_home / config_dir).exists()
+        or (npm / f"{bin_name}.cmd").exists()
+        or (npm / bin_name).exists()
+    )
+    return win_home if windows_install else None
