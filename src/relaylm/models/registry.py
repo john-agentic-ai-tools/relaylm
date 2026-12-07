@@ -2,9 +2,10 @@
 parameters, used to right-size GPU memory at setup time.
 
 Each entry's numbers come from the model's HF `config.json`. To add a
-new model, look up `hidden_size`, `num_hidden_layers`, and the
-parameter count; FP16 is the assumed dtype unless the upstream model
-ships in a different precision.
+new model, look up `hidden_size`, `num_hidden_layers`,
+`num_key_value_heads` x `head_dim` (as `kv_dim`), and the parameter count;
+FP16 is the assumed dtype unless the upstream model ships in a different
+precision.
 """
 
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ _BYTES_PER_PARAM: dict[str, float] = {
 _CUDA_CONTEXT_GB = 0.5
 # Empirical activation/scratch overhead during a profile pass.
 _ACTIVATION_OVERHEAD_FRACTION = 0.15
+# llama.cpp compute buffers + CUDA context, on top of the GGUF file and KV
+# cache, in GiB. Measured 0.2-0.6 on an RTX 3060 Ti (0.6B to 8B, 16k context).
+_LLAMACPP_OVERHEAD_GB = 0.6
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,16 @@ class ModelSpec:
     num_layers: int
     dtype: str = "fp16"
     min_ram_gb: float = 8.0
+    # llama.cpp build: "<repo>/<file>.gguf" and its size on Hugging Face
+    # (decimal GB, as the site lists it).
+    gguf: str | None = None
+    gguf_gb: float = 0.0
+    # KV heads x head_dim (smaller than hidden_size with grouped-query attention).
+    kv_dim: int = 0
+    # Pre-quantized vLLM weights ("awq"), with their measured size on disk:
+    # AWQ keeps embeddings and the LM head in fp16, so params x 0.5 is too low.
+    quant: str | None = None
+    disk_gb: float | None = None
 
     @property
     def bytes_per_param(self) -> float:
@@ -42,6 +56,8 @@ class ModelSpec:
 
     @property
     def weights_gb(self) -> float:
+        if self.disk_gb is not None:
+            return self.disk_gb
         return self.params_b * self.bytes_per_param
 
     @property
@@ -50,12 +66,39 @@ class ModelSpec:
 
     @property
     def kv_bytes_per_token(self) -> int:
-        # Key + value, full precision of the KV elements (matches model dtype).
-        return int(2 * self.hidden_size * self.num_layers * self.bytes_per_param)
+        # Key + value in fp16: both servers keep the KV cache in fp16 even for
+        # int4 weights. Grouped-query attention makes kv_dim < hidden_size.
+        return 2 * (self.kv_dim or self.hidden_size) * self.num_layers * 2
 
     def min_runtime_gb(self, context_tokens: int = 2048) -> float:
         kv_gb = (self.kv_bytes_per_token * context_tokens) / 1024**3  # GiB, as VRAM
         return self.weights_gb + self.overhead_gb + kv_gb
+
+    @property
+    def gguf_repo_file(self) -> tuple[str, str]:
+        repo, _, file = (self.gguf or "").rpartition("/")
+        return repo, file
+
+    @property
+    def gguf_quant(self) -> str:
+        # "Qwen3-4B-Q4_K_M.gguf" -> "Q4_K_M"
+        return (self.gguf or "").removesuffix(".gguf").rsplit("-", 1)[-1]
+
+    @property
+    def gguf_weights_gb(self) -> float:
+        # GiB, like the VRAM and RAM figures it is compared with.
+        return self.gguf_gb * 1e9 / 1024**3
+
+    def gguf_kv_gb(self, context_tokens: int) -> float:
+        # llama.cpp runs with a q8_0 KV cache: 34 bytes per 32 values.
+        return self.kv_bytes_per_token * 17 / 32 * context_tokens / 1024**3
+
+    def gguf_runtime_gb(self, context_tokens: int) -> float:
+        return (
+            self.gguf_weights_gb
+            + self.gguf_kv_gb(context_tokens)
+            + _LLAMACPP_OVERHEAD_GB
+        )
 
 
 # Curated registry. Numbers verified against published HF config.json
@@ -68,6 +111,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=1024,
         num_layers=28,
         min_ram_gb=4.0,
+        gguf="Qwen/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
+        gguf_gb=0.6,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-1.7B",
@@ -75,6 +121,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2048,
         num_layers=28,
         min_ram_gb=6.0,
+        gguf="Qwen/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf",
+        gguf_gb=1.71,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-4B",
@@ -82,6 +131,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2560,
         num_layers=36,
         min_ram_gb=8.0,
+        gguf="Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+        gguf_gb=2.33,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-8B",
@@ -89,6 +141,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=4096,
         num_layers=36,
         min_ram_gb=16.0,
+        gguf="Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+        gguf_gb=4.68,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-14B",
@@ -96,6 +151,42 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=5120,
         num_layers=40,
         min_ram_gb=28.0,
+        gguf="Qwen/Qwen3-14B-GGUF/Qwen3-14B-Q4_K_M.gguf",
+        gguf_gb=8.38,
+        kv_dim=1024,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-4B-AWQ",
+        params_b=4.0,
+        hidden_size=2560,
+        num_layers=36,
+        dtype="int4",
+        min_ram_gb=5.2,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=2.67,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-8B-AWQ",
+        params_b=8.2,
+        hidden_size=4096,
+        num_layers=36,
+        dtype="int4",
+        min_ram_gb=9.3,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=6.1,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-14B-AWQ",
+        params_b=14.8,
+        hidden_size=5120,
+        num_layers=40,
+        dtype="int4",
+        min_ram_gb=14.0,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=9.98,
     ),
     ModelSpec(
         name="mistralai/Mistral-7B-Instruct-v0.3",
@@ -103,6 +194,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=4096,
         num_layers=32,
         min_ram_gb=14.0,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="meta-llama/Llama-3.2-1B-Instruct",
@@ -110,6 +202,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2048,
         num_layers=16,
         min_ram_gb=4.0,
+        kv_dim=512,
     ),
     ModelSpec(
         name="meta-llama/Llama-3.2-3B-Instruct",
@@ -117,6 +210,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=3072,
         num_layers=28,
         min_ram_gb=8.0,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="google/gemma-3-1b-it",
@@ -124,6 +218,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=1152,
         num_layers=26,
         min_ram_gb=4.0,
+        kv_dim=256,
     ),
     ModelSpec(
         name="google/gemma-3-4b-it",
@@ -131,6 +226,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2560,
         num_layers=34,
         min_ram_gb=8.0,
+        kv_dim=1024,
     ),
 )
 
@@ -181,6 +277,7 @@ def heuristic_spec(name: str) -> ModelSpec:
         params_b=params_b,
         hidden_size=hidden,
         num_layers=layers,
+        kv_dim=1024,  # 8 KV heads x 128: every GQA family in the registry
         dtype="fp16",
         min_ram_gb=max(4.0, params_b * 2),
     )

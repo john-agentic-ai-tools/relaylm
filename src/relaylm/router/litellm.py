@@ -21,7 +21,13 @@ from relaylm.container.runtime import (
     remove_container,
     run_container,
 )
-from relaylm.container.vllm import CONFIG_LABEL, CONTAINER_PORT, MANAGED_LABEL
+from relaylm.container.vllm import (
+    CONFIG_LABEL,
+    CONTAINER_PORT,
+    MANAGED_LABEL,
+    NETWORK,
+    VLLM_ALIAS,
+)
 from relaylm.providers.keychain import get_key, store_key
 from relaylm.providers.manager import DEFAULT_MODELS, DEFAULT_URLS
 from relaylm.router.policy import complex_keywords
@@ -30,9 +36,8 @@ ROUTERS = ("litellm", "none")
 # Pinned: the auto-router config keys are still beta upstream (since v1.94).
 ROUTER_IMAGE = "ghcr.io/berriai/litellm:v1.108.9"
 ROUTER_PORT = 4000
-NETWORK = "relaylm"
-VLLM_ALIAS = "relaylm-vllm"
 AUTO_MODEL = "relaylm-auto"
+LOCAL_MODEL = "local"
 CONFIG_FILE = CONFIG_DIR / "router" / "litellm.yml"
 # Distinct value: VLLMManager.reconcile removes every relaylm.managed=true.
 _ROLE = "router"

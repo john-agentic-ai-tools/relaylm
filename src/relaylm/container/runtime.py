@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -58,10 +59,13 @@ def run_container(
     extra_args: list[str] | None = None,
     labels: dict[str, str] | None = None,
     network: str | None = None,
+    network_alias: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [runtime, "run", "-d", "--ipc=host"]
     if network:
         cmd.extend(["--network", network])
+    if network_alias:
+        cmd.extend(["--network-alias", network_alias])
     if ports:
         for host_port, container_port in ports.items():
             # Loopback only: vLLM has no auth, so never expose it to the LAN.
@@ -173,6 +177,23 @@ def pull_image(
     return proc.wait()
 
 
+def container_args(runtime: str, container_id: str) -> list[str]:
+    """Return the arguments the container's entrypoint runs with, or []."""
+    try:
+        result = subprocess.run(
+            [runtime, "inspect", "--format", "{{json .Args}}", container_id],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            args = json.loads(result.stdout.strip() or "[]")
+            return [str(a) for a in args] if isinstance(args, list) else []
+    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
+        pass
+    return []
+
+
 def container_status(runtime: str, container_id: str) -> str:
     """Return the container's state (`running`, `exited`, ...) or `unknown`."""
     try:
@@ -242,9 +263,3 @@ def _run_idempotent(cmd: list[str]) -> None:
 
 def ensure_network(runtime: str, name: str) -> None:
     _run_idempotent([runtime, "network", "create", name])
-
-
-def connect_network(runtime: str, name: str, container_id: str, alias: str) -> None:
-    _run_idempotent(
-        [runtime, "network", "connect", "--alias", alias, name, container_id]
-    )

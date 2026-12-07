@@ -11,7 +11,7 @@
 
 **Local AI routing infrastructure — one command to bootstrap your environment.**
 
-RelayLM auto-detects your hardware (RAM, CPU, GPU), selects appropriate models from Hugging Face, starts a vLLM inference server via Podman or Docker, and configures cloud provider fallback and coding agents — all with a single command.
+RelayLM auto-detects your hardware (RAM, CPU, GPU), selects appropriate models from Hugging Face, starts an inference server via Podman or Docker (vLLM on GPUs with 24 GB of VRAM or more, llama.cpp otherwise, including laptops with no GPU at all), and configures cloud provider fallback and coding agents — all with a single command.
 
 ## Prerequisites
 
@@ -59,17 +59,18 @@ This will:
 
 1. Detect your hardware (RAM, CPU cores, GPU)
 2. Select models appropriate for your system
-3. Pull and start a vLLM container with the selected models
+3. Pull and start a vLLM or llama.cpp container with the selected model
 4. Start a prompt router (LiteLLM) in front of it
 5. Save configuration to `~/.config/relaylm/config.yml`
 
 After setup, your router is available at `http://127.0.0.1:4000/v1`. Send
 model `relaylm-auto`: simple prompts go to the local model, complex ones to
 your cloud provider (see [Prompt Routing](docs/guide.md#prompt-routing)).
-Pass `--router none` to skip the router and use vLLM directly on port 8000.
+Pass `--router none` to skip the router and use the model server directly on port 8000.
 
 On first run, RelayLM prints which model it selected and the memory
-breakdown it computed for vLLM — see [Auto-Sizing](docs/guide.md#auto-sizing).
+breakdown it computed — see [Backends](docs/guide.md#backends) and
+[Auto-Sizing](docs/guide.md#auto-sizing).
 
 ## Next Steps
 

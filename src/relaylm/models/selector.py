@@ -1,11 +1,12 @@
 """Memory-aware model selection.
 
-Picks the largest registry entry that fits in the detected free VRAM at
-a usable minimum context, leaving a safety margin for measurement drift.
+Picks the backend (vLLM for big GPUs, llama.cpp otherwise), then the
+largest registry entry that fits in free VRAM (or free RAM without a GPU)
+at a usable minimum context, leaving a safety margin for measurement drift.
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import (
@@ -20,11 +21,27 @@ from relaylm.models.registry import (
 SAFETY_MARGIN = 0.90
 # Coding agents need this much: OpenCode's prompt and tools alone exceed 8k.
 MIN_CONTEXT_TOKENS = 16384
+# Below this much VRAM on GPU 0, a 4-bit GGUF on llama.cpp gets a bigger model
+# than vLLM's fp16 weights would.
+VLLM_MIN_VRAM_GB = 24.0
+
+# vLLM's awq_marlin kernels need Ampere (sm80) or newer.
+MIN_AWQ_COMPUTE_CAP = 8.0
+
+Backend = Literal["vllm", "llamacpp"]
+
+
+def pick_backend(hardware: HardwareProfile) -> Backend:
+    # Total, not free, VRAM: the choice must not flip with what else is running.
+    if hardware.has_nvidia_gpu and hardware.primary_gpu_vram_gb >= VLLM_MIN_VRAM_GB:
+        return "vllm"
+    return "llamacpp"
 
 
 def select_model(
     hardware: HardwareProfile,
     *,
+    backend: Backend = "vllm",
     min_context: int = MIN_CONTEXT_TOKENS,
     safety_margin: float = SAFETY_MARGIN,
     is_available: Callable[[ModelSpec], bool] = lambda _spec: True,
@@ -36,16 +53,47 @@ def select_model(
     `is_available` is only asked about models that fit, so the (network)
     access check runs for as few models as possible.
     """
+    if backend == "llamacpp":
+        return _select_gguf(hardware, min_context, safety_margin, is_available)
     free_vram_gb = hardware.primary_gpu_vram_free_gb
     if free_vram_gb <= 0:
         return None
 
     budget_gb = free_vram_gb * safety_margin
-    candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
+    cap = hardware.gpu_compute_cap
+    no_awq = cap is not None and cap < MIN_AWQ_COMPUTE_CAP
+    # Bigger model first; at equal size, higher precision first.
+    candidates = sorted(
+        REGISTRY, key=lambda s: (s.params_b, s.bytes_per_param), reverse=True
+    )
     for spec in candidates:
         if spec.min_ram_gb > hardware.ram_gb or tool_parser(spec.name) is None:
             continue
+        if no_awq and spec.quant == "awq":
+            continue
         if spec.min_runtime_gb(min_context) <= budget_gb and is_available(spec):
+            return spec
+    return None
+
+
+def _select_gguf(
+    hardware: HardwareProfile,
+    min_context: int,
+    safety_margin: float,
+    is_available: Callable[[ModelSpec], bool],
+) -> ModelSpec | None:
+    on_gpu = hardware.has_nvidia_gpu
+    free_gb = hardware.primary_gpu_vram_free_gb if on_gpu else hardware.ram_available_gb
+    budget_gb = free_gb * safety_margin
+    candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
+    for spec in candidates:
+        if spec.gguf is None:
+            continue
+        # shortcut: 1B params per logical core keeps CPU prompt reading
+        # bearable; replace with a measured tokens/s probe if it misjudges.
+        if not on_gpu and spec.params_b > hardware.cpu_cores:
+            continue
+        if spec.gguf_runtime_gb(min_context) <= budget_gb and is_available(spec):
             return spec
     return None
 

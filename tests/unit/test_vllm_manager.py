@@ -5,6 +5,13 @@ import pytest
 
 from relaylm.container import vllm
 from relaylm.models.registry import ModelSpec
+from relaylm.models.registry import find as find_spec
+
+
+@pytest.fixture(autouse=True)
+def _no_network_create():
+    with patch.object(vllm, "ensure_network"):
+        yield
 
 
 @pytest.fixture
@@ -85,7 +92,8 @@ class TestBuildVllmArgs:
         # 0.6B model + 4 GB KV budget = plenty of context.
         assert r.max_model_len > 2048
         assert r.max_num_seqs == 1
-        assert "--enforce-eager" in r.args
+        # CUDA graphs on: eager mode cut decode from 117 to 45 tok/s (011 plan).
+        assert "--enforce-eager" not in r.args
         # First flag emitted is the model.
         assert r.args[0:2] == ["--model", "Qwen/Qwen3-0.6B"]
 
@@ -660,3 +668,108 @@ class TestExplainStartupFailure:
 
     def test_no_logs(self) -> None:
         assert "no logs" in vllm.explain_startup_failure("", "m/x", has_token=True)
+
+
+QWEN4B = find_spec("Qwen/Qwen3-4B")
+
+
+class TestLlamaCpp:
+    def test_args_on_cpu(self) -> None:
+        assert QWEN4B is not None
+        r = vllm.build_llamacpp_args([QWEN4B], gpu=False)
+        a = r.args
+        assert a[a.index("--hf-repo") + 1] == "Qwen/Qwen3-4B-GGUF"
+        assert a[a.index("--hf-file") + 1] == "Qwen3-4B-Q4_K_M.gguf"
+        assert a[a.index("-c") + 1] == "16384"
+        assert a[a.index("--port") + 1] == str(vllm.CONTAINER_PORT)
+        assert "--jinja" in a and "-ngl" not in a
+        assert a[a.index("-ctk") + 1] == a[a.index("-ctv") + 1] == "q8_0"
+        assert r.max_model_len == 16384
+        # 2.33 GB on Hugging Face is 2.17 GiB.
+        assert r.weights_gb == pytest.approx(2.17, abs=0.01)
+
+    def test_args_on_gpu_and_context_override(self) -> None:
+        assert QWEN4B is not None
+        r = vllm.build_llamacpp_args(
+            [QWEN4B], gpu=True, overrides=vllm.VLLMOverrides(max_model_len=8192)
+        )
+        assert r.args[r.args.index("-ngl") + 1] == "999"
+        assert r.args[r.args.index("-c") + 1] == "8192"
+
+    def test_rejects_model_without_gguf(self, primary_spec: ModelSpec) -> None:
+        with pytest.raises(ValueError):
+            vllm.build_llamacpp_args([primary_spec], gpu=False)
+
+    @pytest.mark.parametrize(
+        ("gpu", "image"),
+        [(False, vllm.LLAMACPP_IMAGE), (True, vllm.LLAMACPP_CUDA_IMAGE)],
+    )
+    def test_start_container(self, gpu: bool, image: str) -> None:
+        mgr = vllm.VLLMManager(runtime="docker", backend="llamacpp", gpu=gpu)
+        assert mgr.label == "llama.cpp"
+        result = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch.object(vllm, "run_container", return_value=result) as rc:
+            mgr.start_container([QWEN4B], gpu=gpu, **_hw_inputs())  # type: ignore[list-item]
+        kw = rc.call_args.kwargs
+        assert kw["image"] == image and kw["gpu"] is gpu
+        assert kw["env"]["LLAMA_CACHE"].startswith("/root/.cache/huggingface")
+        assert kw["env"]["LLAMA_ARG_REASONING"] == "off"
+        assert ("CUDA_VISIBLE_DEVICES" in kw["env"]) is gpu
+        assert "--hf-repo" in kw["extra_args"]
+
+    def test_signature_differs_from_vllm(self) -> None:
+        assert QWEN4B is not None
+        llama = vllm.VLLMManager(runtime="docker", backend="llamacpp", gpu=True)
+        v = vllm.VLLMManager(runtime="docker")
+        assert llama._signature([QWEN4B], True, None) != v._signature(
+            [QWEN4B], True, None
+        )
+
+
+def test_starts_on_router_network(
+    manager: vllm.VLLMManager, primary_spec: ModelSpec
+) -> None:
+    result = MagicMock(returncode=0, stdout="cid\n", stderr="")
+    with patch.object(vllm, "run_container", return_value=result) as rc:
+        manager.start_container([primary_spec], **_hw_inputs())
+    assert rc.call_args.kwargs["network"] == vllm.NETWORK
+    assert rc.call_args.kwargs["network_alias"] == vllm.VLLM_ALIAS
+
+
+class TestHeldMemory:
+    def _held(
+        self, rows: list[tuple[str, str, str]], args: list[str], total: float = 8.0
+    ) -> float | None:
+        m = vllm.VLLMManager(runtime="docker")
+        assert QWEN4B is not None
+        with (
+            patch.object(vllm, "list_managed_containers", return_value=rows),
+            patch.object(vllm, "container_args", return_value=args),
+        ):
+            return m.held_memory_gb(QWEN4B, total)
+
+    def test_vllm_share_of_vram(self) -> None:
+        args = ["--model", "Qwen/Qwen3-4B", "--gpu-memory-utilization", "0.5"]
+        assert self._held([("id1", "running", "sig")], args, total=24.0) == 12.0
+
+    def test_llamacpp_estimate_at_container_context(self) -> None:
+        assert QWEN4B is not None
+        args = vllm.build_llamacpp_args([QWEN4B], gpu=True).args
+        held = self._held([("id1", "running", "sig")], args)
+        assert held == pytest.approx(QWEN4B.gguf_runtime_gb(16384))
+
+    def test_none_when_only_exited(self) -> None:
+        args = ["--gpu-memory-utilization", "0.5"]
+        assert self._held([("id1", "exited", "sig")], args) is None
+
+    def test_none_when_args_unreadable(self) -> None:
+        assert self._held([("id1", "running", "sig")], []) is None
+        bad = ["--gpu-memory-utilization", "lots"]
+        assert self._held([("id1", "running", "sig")], bad) is None
+
+
+def test_llamacpp_signature_covers_reasoning_env() -> None:
+    # Containers started before LLAMA_ARG_REASONING=off must be replaced.
+    mgr = vllm.VLLMManager(runtime="docker", backend="llamacpp", gpu=True)
+    assert QWEN4B is not None
+    assert "LLAMA_ARG_REASONING=off" in mgr._backend_args([QWEN4B], True)

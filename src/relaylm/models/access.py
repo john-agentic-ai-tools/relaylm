@@ -13,8 +13,12 @@ from typing import Literal
 Access = Literal["ok", "gated", "missing", "unknown"]
 
 
-def check_access(model_id: str, token: str | None) -> Access:
-    """Probe the model's config.json the same way vLLM will download it.
+def check_access(
+    model_id: str, token: str | None, filename: str = "config.json"
+) -> Access:
+    """Probe a file of the model the same way the server will download it.
+
+    vLLM reads config.json; llama.cpp reads the one GGUF file it serves.
 
     "gated": exists but this token may not download it.
     "missing": no such repo, or private.
@@ -22,7 +26,8 @@ def check_access(model_id: str, token: str | None) -> Access:
     """
     url = (
         "https://huggingface.co/"
-        f"{urllib.parse.quote(model_id, safe='/')}/resolve/main/config.json"
+        f"{urllib.parse.quote(model_id, safe='/')}/resolve/main/"
+        f"{urllib.parse.quote(filename)}"
     )
     req = urllib.request.Request(url, method="HEAD")
     if token:

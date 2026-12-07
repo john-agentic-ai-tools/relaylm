@@ -129,3 +129,11 @@ class TestWsl2:
         (win_home / ".config" / "opencode").mkdir(parents=True)
         _cfg(home).mkdir(parents=True)
         assert opencode.config_path() == _cfg(home) / "opencode.json"
+
+
+def test_provider_offers_local_with_context_limit() -> None:
+    models = opencode.provider_block(URL, KEY)["models"]
+    assert set(models) == {"relaylm-auto", "local"}
+    for m in models.values():
+        assert m["limit"]["context"] == 16384
+        assert m["limit"]["output"] < m["limit"]["context"]

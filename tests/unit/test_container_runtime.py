@@ -292,19 +292,15 @@ class TestNetworks:
             runtime.ensure_network("docker", "relaylm")
         assert run.call_args.args[0] == ["docker", "network", "create", "relaylm"]
 
-    def test_connect_ok_when_already_connected(self) -> None:
-        done = MagicMock(returncode=125, stderr="cid is already connected")
-        with patch("subprocess.run", return_value=done) as run:
-            runtime.connect_network("podman", "relaylm", "cid", "relaylm-vllm")
-        assert run.call_args.args[0] == [
-            "podman",
-            "network",
-            "connect",
-            "--alias",
-            "relaylm-vllm",
-            "relaylm",
-            "cid",
-        ]
+    def test_network_alias_flag(self) -> None:
+        completed = MagicMock(returncode=0, stdout="cid\n", stderr="")
+        with patch("subprocess.run", return_value=completed) as run:
+            runtime.run_container(
+                "podman", "img", network="relaylm", network_alias="relaylm-vllm"
+            )
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index("--network-alias") + 1] == "relaylm-vllm"
+        assert cmd.index("--network-alias") < cmd.index("img")
 
     def test_real_failure_raises(self) -> None:
         done = MagicMock(returncode=1, stderr="permission denied")
@@ -317,3 +313,17 @@ class TestNetworks:
 def _no_real_subprocess() -> None:
     # Defensive: ensure we never accidentally spawn real subprocesses in these tests.
     return None
+
+
+class TestContainerArgs:
+    def test_parses_inspect_json(self) -> None:
+        done = MagicMock(returncode=0, stdout='["-c", "16384"]\n', stderr="")
+        with patch("subprocess.run", return_value=done):
+            assert runtime.container_args("docker", "cid") == ["-c", "16384"]
+
+    def test_empty_on_failure_or_bad_json(self) -> None:
+        with patch("subprocess.run", return_value=MagicMock(returncode=1)):
+            assert runtime.container_args("docker", "cid") == []
+        bad = MagicMock(returncode=0, stdout="not json", stderr="")
+        with patch("subprocess.run", return_value=bad):
+            assert runtime.container_args("docker", "cid") == []

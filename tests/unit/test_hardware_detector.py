@@ -1,3 +1,4 @@
+import io
 import subprocess
 from unittest.mock import MagicMock, patch
 
@@ -140,3 +141,32 @@ class TestHardwareProfileVram:
         )
         assert hp.primary_gpu_vram_gb == 8.0
         assert hp.primary_gpu_vram_free_gb == 7.0
+
+
+class TestMemAvailable:
+    def test_reads_mem_available(self) -> None:
+        meminfo = "MemTotal:       14680064 kB\nMemAvailable:    9437184 kB\n"
+        with patch("builtins.open", return_value=io.StringIO(meminfo)):
+            assert detector._read_mem_available() == 9.0
+
+    def test_profile_defaults_available_to_total(self) -> None:
+        assert HardwareProfile(ram_gb=16.0, cpu_cores=4).ram_available_gb == 16.0
+
+
+class TestGpuComputeCap:
+    def test_parses_compute_cap(self) -> None:
+        completed = MagicMock(returncode=0, stdout="8.6\n7.5\n", stderr="")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed) as run,
+        ):
+            assert detector._gpu_compute_cap() == 8.6
+        assert "--query-gpu=compute_cap" in run.call_args.args[0]
+
+    def test_compute_cap_none_on_old_driver(self) -> None:
+        completed = MagicMock(returncode=2, stdout="", stderr="not a valid field")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed),
+        ):
+            assert detector._gpu_compute_cap() is None

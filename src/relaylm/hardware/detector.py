@@ -28,10 +28,18 @@ class HardwareProfile:
         has_nvidia_gpu: bool = False,
         gpu_vram_gb: list[float] | None = None,
         gpu_vram_free_gb: list[float] | None = None,
+        ram_available_gb: float | None = None,
+        gpu_compute_cap: float | None = None,
     ):
         self.ram_gb = ram_gb
+        # Free RAM right now; llama.cpp on CPU sizes against this, not the total.
+        self.ram_available_gb = (
+            ram_available_gb if ram_available_gb is not None else ram_gb
+        )
         self.cpu_cores = cpu_cores
         self.has_nvidia_gpu = has_nvidia_gpu
+        # GPU 0's CUDA compute capability; None when nvidia-smi can't report it.
+        self.gpu_compute_cap = gpu_compute_cap
         self.gpu_vram_gb = gpu_vram_gb or []
         # If free wasn't reported, fall back to total (best-effort).
         self.gpu_vram_free_gb = (
@@ -50,21 +58,35 @@ class HardwareProfile:
 
     def __repr__(self) -> str:
         return (
-            f"HardwareProfile(ram={self.ram_gb}GB, cpu={self.cpu_cores} cores, "
-            f"nvidia={self.has_nvidia_gpu}, "
+            f"HardwareProfile(ram={self.ram_gb}GB "
+            f"({self.ram_available_gb}GB available), cpu={self.cpu_cores} cores, "
+            f"nvidia={self.has_nvidia_gpu}, compute_cap={self.gpu_compute_cap}, "
             f"vram_total={self.gpu_vram_gb}, vram_free={self.gpu_vram_free_gb})"
         )
 
 
 def _read_meminfo() -> float:
+    return _read_meminfo_field("MemTotal:") or _read_sysctl_mem()
+
+
+def _read_mem_available() -> float:
+    """Free RAM incl. reclaimable cache; total where /proc/meminfo is absent."""
+    return _read_meminfo_field("MemAvailable:") or _read_meminfo()
+
+
+def _read_meminfo_field(field: str) -> float | None:
     try:
         with open("/proc/meminfo") as f:
             for line in f:
-                if line.startswith("MemTotal:"):
+                if line.startswith(field):
                     kb = int(line.split()[1])
                     return round(kb / 1024 / 1024, 1)
     except FileNotFoundError:
         pass
+    return None
+
+
+def _read_sysctl_mem() -> float:
     try:
         result = subprocess.run(
             ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5
@@ -114,6 +136,26 @@ def _detect_nvidia_gpu() -> tuple[bool, list[float], list[float]]:
     return (False, [], [])
 
 
+def _gpu_compute_cap() -> float | None:
+    """GPU 0's compute capability, e.g. 8.6. Separate query: drivers older
+    than 510 reject the field, and that must not hide the GPU itself."""
+    binary = _nvidia_smi_path()
+    if binary is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return float(result.stdout.strip().splitlines()[0])
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
+
+
 def detect() -> HardwareProfile:
     ram_gb = _read_meminfo()
     cpu_cores = _read_cpu_cores()
@@ -124,4 +166,6 @@ def detect() -> HardwareProfile:
         has_nvidia_gpu=has_nvidia,
         gpu_vram_gb=vram_total,
         gpu_vram_free_gb=vram_free,
+        ram_available_gb=_read_mem_available(),
+        gpu_compute_cap=_gpu_compute_cap() if has_nvidia else None,
     )
