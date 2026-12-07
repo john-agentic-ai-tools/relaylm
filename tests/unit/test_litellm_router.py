@@ -198,3 +198,52 @@ class TestRoutingPolicy:
         }
         cfg, _ = litellm.router_inputs("m", config)
         assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": ["banana"]}]
+
+
+class TestLengthRouting:
+    CLOUDS = {"anthropic": {}, "openai": {}}
+
+    def _by_name(self, cfg: dict) -> dict:
+        return {m["model_name"]: m for m in cfg["model_list"]}
+
+    def test_input_limit_leaves_reply_room_and_margin(self) -> None:
+        assert litellm.local_input_limit(16384) == int((16384 - 4096) * 0.9)
+        assert litellm.local_input_limit(32768) > litellm.local_input_limit(16384)
+
+    def test_auto_overflows_to_clouds_in_order(self) -> None:
+        cfg = litellm.build_litellm_config(
+            "m", self.CLOUDS, ["openai", "anthropic"], context_tokens=16384
+        )
+        models = self._by_name(cfg)
+        limit = litellm.local_input_limit(16384)
+        assert models["local-auto"]["model_info"]["max_input_tokens"] == limit
+        assert (
+            models["local-auto"]["litellm_params"] == models["local"]["litellm_params"]
+        )
+        assert _tiers(cfg)["SIMPLE"] == _tiers(cfg)["MEDIUM"] == "local-auto"
+        rs = cfg["router_settings"]
+        assert rs["enable_pre_call_checks"] is True
+        assert rs["context_window_fallbacks"] == [
+            {"local-auto": ["openai", "anthropic"]}
+        ]
+
+    def test_pinned_local_never_falls_back(self) -> None:
+        cfg = litellm.build_litellm_config(
+            "m", self.CLOUDS, ["anthropic"], context_tokens=16384
+        )
+        local = self._by_name(cfg)["local"]
+        assert local["model_info"]["max_input_tokens"] > 0
+        fallbacks = cfg["router_settings"]["context_window_fallbacks"]
+        assert all("local" not in f for f in fallbacks)
+        assert "fallbacks" not in cfg["router_settings"]
+
+    def test_local_only_refuses_long_prompts_without_fallback(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, [], context_tokens=32768)
+        assert "local-auto" not in self._by_name(cfg)
+        assert set(_tiers(cfg).values()) == {"local"}
+        assert cfg["router_settings"] == {"enable_pre_call_checks": True}
+
+    def test_unknown_context_keeps_old_config(self) -> None:
+        cfg = litellm.build_litellm_config("m", self.CLOUDS, ["anthropic"])
+        assert "router_settings" not in cfg
+        assert "model_info" not in self._by_name(cfg)["local"]

@@ -44,11 +44,13 @@ _WAIT_LOG_MAX_CHARS = 90
 def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
     """Start or refresh the LiteLLM router; return its URL, or None on failure."""
     from relaylm.config.loader import load_config
+    from relaylm.container.vllm import running_context
     from relaylm.router.litellm import LiteLLMManager, router_inputs
 
     mgr = LiteLLMManager(rt, port=router_port)
     try:
-        litellm_config, env = router_inputs(local_model, load_config())
+        context = running_context(rt)
+        litellm_config, env = router_inputs(local_model, load_config(), context)
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)

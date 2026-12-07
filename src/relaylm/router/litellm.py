@@ -38,6 +38,18 @@ ROUTER_IMAGE = "ghcr.io/berriai/litellm:v1.108.9"
 ROUTER_PORT = 4000
 AUTO_MODEL = "relaylm-auto"
 LOCAL_MODEL = "local"
+# The auto router's own name for the local server: only it overflows to the
+# cloud, so a request for `local` never leaves the machine.
+_LOCAL_AUTO = "local-auto"
+# Room kept for the reply. Agents are told the same output limit.
+OUTPUT_RESERVE_TOKENS = 4096
+
+
+def local_input_limit(context_tokens: int) -> int:
+    # 10% margin: LiteLLM counts with its own tokenizer, not the model's.
+    return int((context_tokens - OUTPUT_RESERVE_TOKENS) * 0.9)
+
+
 CONFIG_FILE = CONFIG_DIR / "router" / "litellm.yml"
 # Distinct value: VLLMManager.reconcile removes every relaylm.managed=true.
 _ROLE = "router"
@@ -49,18 +61,24 @@ def build_litellm_config(
     providers: dict[str, dict[str, Any]],
     order: list[str],
     keywords: list[str] | None = None,
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """LiteLLM proxy config. `providers` holds only those with a usable key."""
-    model_list: list[dict[str, Any]] = [
-        {
-            "model_name": "local",
-            "litellm_params": {
-                "model": f"hosted_vllm/{local_model}",
-                "api_base": f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",
-            },
-        }
-    ]
-    cloud: str | None = None
+    """LiteLLM proxy config. `providers` holds only those with a usable key.
+
+    With `context_tokens` (the local server's window), prompts too long for
+    it are refused before they reach it; `relaylm-auto` sends those to the
+    cloud instead.
+    """
+    local: dict[str, Any] = {
+        "litellm_params": {
+            "model": f"hosted_vllm/{local_model}",
+            "api_base": f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",
+        },
+    }
+    if context_tokens:
+        local["model_info"] = {"max_input_tokens": local_input_limit(context_tokens)}
+    model_list: list[dict[str, Any]] = [{"model_name": LOCAL_MODEL, **local}]
+    clouds: list[str] = []
     for name in dict.fromkeys([*order, *providers]):
         cfg = providers.get(name)
         if cfg is None or name not in DEFAULT_MODELS:
@@ -73,13 +91,22 @@ def build_litellm_config(
         if base_url and base_url != DEFAULT_URLS[name]:
             params["api_base"] = base_url
         model_list.append({"model_name": name, "litellm_params": params})
-        cloud = cloud or name
+        clouds.append(name)
 
-    hard = cloud or "local"
+    cloud = clouds[0] if clouds else None
+    easy = LOCAL_MODEL
+    router_settings: dict[str, Any] = {}
+    if context_tokens:
+        router_settings["enable_pre_call_checks"] = True
+        if clouds:
+            easy = _LOCAL_AUTO
+            model_list.append({"model_name": _LOCAL_AUTO, **local})
+            router_settings["context_window_fallbacks"] = [{_LOCAL_AUTO: clouds}]
+    hard = cloud or LOCAL_MODEL
     router_config: dict[str, Any] = {
         "tiers": {
-            "SIMPLE": "local",
-            "MEDIUM": "local",
+            "SIMPLE": easy,
+            "MEDIUM": easy,
             "COMPLEX": hard,
             "REASONING": hard,
         }
@@ -94,12 +121,13 @@ def build_litellm_config(
             "litellm_params": {
                 "model": "auto_router/complexity_router",
                 "complexity_router_config": router_config,
-                "complexity_router_default_model": "local",
+                "complexity_router_default_model": easy,
             },
         }
     )
     return {
         "model_list": model_list,
+        **({"router_settings": router_settings} if router_settings else {}),
         # The router spends cloud credits, so other local users need the key.
         "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
         # Claude Code's /v1/messages would otherwise reach "openai" providers
@@ -119,7 +147,7 @@ def master_key() -> str:
 
 
 def router_inputs(
-    local_model: str, config: dict[str, Any]
+    local_model: str, config: dict[str, Any], context_tokens: int | None = None
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """(litellm config, container env with API keys) from relaylm's config."""
     usable: dict[str, dict[str, Any]] = {}
@@ -134,7 +162,8 @@ def router_inputs(
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])
     keywords = complex_keywords(config)
-    return build_litellm_config(local_model, usable, order, keywords), env
+    cfg = build_litellm_config(local_model, usable, order, keywords, context_tokens)
+    return cfg, env
 
 
 def config_signature(config_text: str, image: str, port: int) -> str:

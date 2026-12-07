@@ -7,7 +7,7 @@ from typing import Any
 
 from relaylm.agents import jsonfile
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
-from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL
+from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL, OUTPUT_RESERVE_TOKENS
 from relaylm.schemas.autoconfig import AgentConfigResult
 
 NAME = "opencode"
@@ -33,7 +33,7 @@ def config_path() -> Path:
 # may route to the local model, so it gets the same limit.
 # shortcut: assumes setup's default context; read the saved --max-model-len
 # if users start changing it.
-_LIMIT = {"context": MIN_CONTEXT_TOKENS, "output": 4096}
+_LIMIT = {"context": MIN_CONTEXT_TOKENS, "output": OUTPUT_RESERVE_TOKENS}
 
 
 def provider_block(url: str, key: str) -> dict[str, Any]:

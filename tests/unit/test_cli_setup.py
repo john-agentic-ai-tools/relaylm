@@ -58,6 +58,7 @@ def _run(
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
+        patch("relaylm.container.vllm.running_context", return_value=16384),
         patch(
             "relaylm.agents.detector.run_autoconfig",
             autoconfig or MagicMock(return_value=MagicMock(summary="agents")),
