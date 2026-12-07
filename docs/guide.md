@@ -278,6 +278,10 @@ tokens/s and reads a 14k-token agent prompt in about 7 s.
 your vLLM container with llama.cpp (it asks first unless you pass `--yes`).
 If your saved model has no GGUF build, a new model is picked.
 
+**Re-running setup** counts the memory RelayLM's own model server holds as
+free, so if a bigger model now fits (say you closed other GPU apps), setup
+switches to it. Otherwise it keeps the running model.
+
 #### CPU-only machines
 
 Without a GPU, RelayLM also caps the model at one billion parameters per

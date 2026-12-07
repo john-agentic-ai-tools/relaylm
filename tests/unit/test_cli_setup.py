@@ -22,6 +22,7 @@ HW = HardwareProfile(
 def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
     m = MagicMock()
     m.find_existing.return_value = existing or []
+    m.held_memory_gb.return_value = None
     m.reconcile.return_value = (
         "cid",
         False,
@@ -306,3 +307,66 @@ def test_saved_non_gguf_model_is_reselected_on_llamacpp() -> None:
     assert result.exit_code == 0, result.output
     specs = manager.reconcile.call_args.kwargs["specs"]
     assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]
+
+
+def _card_8gb(free: float) -> HardwareProfile:
+    return HardwareProfile(
+        ram_gb=32.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[8.0],
+        gpu_vram_free_gb=[free],
+    )
+
+
+def test_rerun_counts_our_container_and_switches_to_bigger() -> None:
+    # llama.cpp serving 4B holds ~4 GB; with it counted, 8B fits.
+    save_config({"models": [{"name": "Qwen/Qwen3-4B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_memory_gb.return_value = 3.97
+    result, _ = _run([], manager, hw=_card_8gb(2.9))
+    assert result.exit_code == 0, result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-8B"]
+    assert "switching from Qwen/Qwen3-4B to Qwen/Qwen3-8B" in result.output
+
+
+def test_rerun_keeps_model_when_nothing_bigger_fits() -> None:
+    save_config({"models": [{"name": "Qwen/Qwen3-4B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_memory_gb.return_value = 3.97
+    result, _ = _run([], manager, hw=_card_8gb(0.5))
+    assert result.exit_code == 0, result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]
+    assert "keeping the configured model" in result.output
+
+
+def test_rerun_on_cpu_counts_container_ram() -> None:
+    # 1.7B saved on a 4-core laptop; its RAM back makes 4B fit.
+    save_config({"models": [{"name": "Qwen/Qwen3-1.7B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_memory_gb.return_value = 3.1
+    hw = HardwareProfile(ram_gb=14.0, cpu_cores=4, ram_available_gb=2.0)
+    result, _ = _run([], manager, hw=hw)
+    assert result.exit_code == 0, result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]
+
+
+def test_rerun_on_vllm_switches_to_awq() -> None:
+    # 24 GB card: our vLLM 0.6B holds 0.3 x 24 GB.
+    save_config({"models": [{"name": "Qwen/Qwen3-0.6B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_memory_gb.return_value = 7.2
+    busy = HardwareProfile(
+        ram_gb=64.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[24.0],
+        gpu_vram_free_gb=[14.8],
+    )
+    result, _ = _run([], manager, hw=busy)
+    assert result.exit_code == 0, result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-14B-AWQ"]

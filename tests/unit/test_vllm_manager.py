@@ -733,3 +733,35 @@ def test_starts_on_router_network(
         manager.start_container([primary_spec], **_hw_inputs())
     assert rc.call_args.kwargs["network"] == vllm.NETWORK
     assert rc.call_args.kwargs["network_alias"] == vllm.VLLM_ALIAS
+
+
+class TestHeldMemory:
+    def _held(
+        self, rows: list[tuple[str, str, str]], args: list[str], total: float = 8.0
+    ) -> float | None:
+        m = vllm.VLLMManager(runtime="docker")
+        assert QWEN4B is not None
+        with (
+            patch.object(vllm, "list_managed_containers", return_value=rows),
+            patch.object(vllm, "container_args", return_value=args),
+        ):
+            return m.held_memory_gb(QWEN4B, total)
+
+    def test_vllm_share_of_vram(self) -> None:
+        args = ["--model", "Qwen/Qwen3-4B", "--gpu-memory-utilization", "0.5"]
+        assert self._held([("id1", "running", "sig")], args, total=24.0) == 12.0
+
+    def test_llamacpp_estimate_at_container_context(self) -> None:
+        assert QWEN4B is not None
+        args = vllm.build_llamacpp_args([QWEN4B], gpu=True).args
+        held = self._held([("id1", "running", "sig")], args)
+        assert held == pytest.approx(QWEN4B.gguf_runtime_gb(16384))
+
+    def test_none_when_only_exited(self) -> None:
+        args = ["--gpu-memory-utilization", "0.5"]
+        assert self._held([("id1", "exited", "sig")], args) is None
+
+    def test_none_when_args_unreadable(self) -> None:
+        assert self._held([("id1", "running", "sig")], []) is None
+        bad = ["--gpu-memory-utilization", "lots"]
+        assert self._held([("id1", "running", "sig")], bad) is None

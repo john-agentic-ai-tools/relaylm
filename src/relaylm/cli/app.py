@@ -1,3 +1,4 @@
+import copy
 import getpass
 import os
 import sys
@@ -251,12 +252,35 @@ def setup(
         saved_specs = resolve_specs(saved[:1])
         # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
         # can't move to llama.cpp: pick afresh, reconcile replaces the container.
-        if saved and running and not (llamacpp and saved_specs[0].gguf is None):
-            # Our own container holds most of the memory right now, so a fresh
-            # selection would see no room. Keep the model it is serving.
+        saved_ok = bool(saved) and not (llamacpp and saved_specs[0].gguf is None)
+        current = saved_specs[0] if running and saved_ok else None
+        held = (
+            manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
+            if saved and running
+            else None
+        )
+        if current is not None and held is None:
+            # Our container holds memory we can't measure, so a fresh selection
+            # would see too little room. Keep the model it is serving.
             typer.echo(f"{label} is already running; keeping the configured model.")
-            selected_specs = saved_specs
+            selected_specs = [current]
         else:
+            select_hw = hardware
+            if held is not None:
+                # What our own container holds is ours to reuse.
+                select_hw = copy.copy(hardware)
+                if hardware.has_nvidia_gpu:
+                    select_hw.gpu_vram_free_gb = [
+                        min(
+                            hardware.primary_gpu_vram_gb,
+                            hardware.primary_gpu_vram_free_gb + held,
+                        ),
+                        *hardware.gpu_vram_free_gb[1:],
+                    ]
+                else:
+                    select_hw.ram_available_gb = min(
+                        hardware.ram_gb, hardware.ram_available_gb + held
+                    )
             skipped: list[str] = []
 
             def _available(spec: ModelSpec) -> bool:
@@ -266,12 +290,22 @@ def setup(
                     return False
                 return True
 
-            chosen = select_model(hardware, backend=backend, is_available=_available)
+            chosen = select_model(select_hw, backend=backend, is_available=_available)
             for name in skipped:
                 typer.echo(
                     f"Skipping {name}: gated model, your account has no access. "
                     f"Accept the license at https://huggingface.co/{name} "
                     "and set HF_TOKEN to use it."
+                )
+            if current is not None and (
+                chosen is None or chosen.params_b <= current.params_b
+            ):
+                typer.echo(f"{label} is already running; keeping the configured model.")
+                chosen = current
+            elif current is not None and chosen is not None:
+                typer.echo(
+                    f"There is room for a bigger model: switching from "
+                    f"{current.name} to {chosen.name}."
                 )
             if chosen is None:
                 if hardware.has_nvidia_gpu:

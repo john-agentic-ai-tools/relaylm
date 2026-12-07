@@ -9,6 +9,7 @@ from pathlib import Path
 
 from relaylm.container.runtime import (
     PullProgress,
+    container_args,
     container_status,
     detect_runtime,
     ensure_network,
@@ -363,6 +364,27 @@ class VLLMManager:
     def find_existing(self) -> list[ManagedContainer]:
         rows = list_managed_containers(self.runtime)
         return [ManagedContainer(id=i, status=s, signature=g) for i, s, g in rows]
+
+    def held_memory_gb(self, spec: ModelSpec, total_vram_gb: float) -> float | None:
+        """Memory our running server holds, ours to reuse when picking again.
+
+        vLLM: its `--gpu-memory-utilization` share of VRAM. llama.cpp: the
+        estimate for `spec` (the saved model) at the container's `-c`. None
+        when nothing runs or the arguments can't be read.
+        """
+        for c in self.find_existing():
+            if c.status != "running":
+                continue
+            args = container_args(self.runtime, c.id)
+            try:
+                if "--gpu-memory-utilization" in args:
+                    i = args.index("--gpu-memory-utilization")
+                    return float(args[i + 1]) * total_vram_gb
+                if "--hf-file" in args and spec.gguf is not None:
+                    return spec.gguf_runtime_gb(int(args[args.index("-c") + 1]))
+            except (IndexError, ValueError):
+                return None
+        return None
 
     def reconcile(
         self,

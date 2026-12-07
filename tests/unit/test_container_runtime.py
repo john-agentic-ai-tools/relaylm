@@ -313,3 +313,17 @@ class TestNetworks:
 def _no_real_subprocess() -> None:
     # Defensive: ensure we never accidentally spawn real subprocesses in these tests.
     return None
+
+
+class TestContainerArgs:
+    def test_parses_inspect_json(self) -> None:
+        done = MagicMock(returncode=0, stdout='["-c", "16384"]\n', stderr="")
+        with patch("subprocess.run", return_value=done):
+            assert runtime.container_args("docker", "cid") == ["-c", "16384"]
+
+    def test_empty_on_failure_or_bad_json(self) -> None:
+        with patch("subprocess.run", return_value=MagicMock(returncode=1)):
+            assert runtime.container_args("docker", "cid") == []
+        bad = MagicMock(returncode=0, stdout="not json", stderr="")
+        with patch("subprocess.run", return_value=bad):
+            assert runtime.container_args("docker", "cid") == []
