@@ -29,6 +29,7 @@ class HardwareProfile:
         gpu_vram_gb: list[float] | None = None,
         gpu_vram_free_gb: list[float] | None = None,
         ram_available_gb: float | None = None,
+        gpu_compute_cap: float | None = None,
     ):
         self.ram_gb = ram_gb
         # Free RAM right now; llama.cpp on CPU sizes against this, not the total.
@@ -37,6 +38,8 @@ class HardwareProfile:
         )
         self.cpu_cores = cpu_cores
         self.has_nvidia_gpu = has_nvidia_gpu
+        # GPU 0's CUDA compute capability; None when nvidia-smi can't report it.
+        self.gpu_compute_cap = gpu_compute_cap
         self.gpu_vram_gb = gpu_vram_gb or []
         # If free wasn't reported, fall back to total (best-effort).
         self.gpu_vram_free_gb = (
@@ -57,7 +60,7 @@ class HardwareProfile:
         return (
             f"HardwareProfile(ram={self.ram_gb}GB "
             f"({self.ram_available_gb}GB available), cpu={self.cpu_cores} cores, "
-            f"nvidia={self.has_nvidia_gpu}, "
+            f"nvidia={self.has_nvidia_gpu}, compute_cap={self.gpu_compute_cap}, "
             f"vram_total={self.gpu_vram_gb}, vram_free={self.gpu_vram_free_gb})"
         )
 
@@ -133,6 +136,26 @@ def _detect_nvidia_gpu() -> tuple[bool, list[float], list[float]]:
     return (False, [], [])
 
 
+def _gpu_compute_cap() -> float | None:
+    """GPU 0's compute capability, e.g. 8.6. Separate query: drivers older
+    than 510 reject the field, and that must not hide the GPU itself."""
+    binary = _nvidia_smi_path()
+    if binary is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return float(result.stdout.strip().splitlines()[0])
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
+
+
 def detect() -> HardwareProfile:
     ram_gb = _read_meminfo()
     cpu_cores = _read_cpu_cores()
@@ -144,4 +167,5 @@ def detect() -> HardwareProfile:
         gpu_vram_gb=vram_total,
         gpu_vram_free_gb=vram_free,
         ram_available_gb=_read_mem_available(),
+        gpu_compute_cap=_gpu_compute_cap() if has_nvidia else None,
     )

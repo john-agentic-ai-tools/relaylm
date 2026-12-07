@@ -147,3 +147,43 @@ class TestSelectGguf:
             is_available=lambda s: seen.append(s.name) or False,
         )
         assert seen and all(find_spec(n).gguf for n in seen)  # type: ignore[union-attr]
+
+
+class TestAwqOnVllm:
+    """AWQ entries are for vLLM, which runs on 24 GB+ cards."""
+
+    @staticmethod
+    def _card(free: float, cap: float | None = 8.6) -> HardwareProfile:
+        return HardwareProfile(
+            ram_gb=64.0,
+            cpu_cores=16,
+            has_nvidia_gpu=True,
+            gpu_vram_gb=[24.0],
+            gpu_vram_free_gb=[free],
+            gpu_compute_cap=cap,
+        )
+
+    def test_24gb_card_gets_14b_awq(self) -> None:
+        # fp16 8B needs ~21.6 GB at 16k context: over the 19.8 GB budget.
+        chosen = select_model(self._card(22.0))
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-14B-AWQ"
+
+    def test_pre_ampere_gpu_gets_no_awq(self) -> None:
+        chosen = select_model(self._card(22.0, cap=7.5))
+        assert chosen is not None and chosen.quant is None
+
+    def test_unknown_compute_cap_allows_awq(self) -> None:
+        chosen = select_model(self._card(22.0, cap=None))
+        assert chosen is not None and chosen.quant == "awq"
+
+    def test_equal_params_prefers_fp16_when_it_fits(self) -> None:
+        chosen = select_model(self._card(22.0), is_available=lambda s: s.params_b <= 4)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-4B"
+
+    def test_awq_uses_measured_disk_size(self) -> None:
+        spec = find_spec("Qwen/Qwen3-14B-AWQ")
+        assert spec is not None and spec.weights_gb == 9.98
+
+    def test_llamacpp_never_picks_awq(self) -> None:
+        chosen = select_model(self._card(22.0), backend="llamacpp")
+        assert chosen is not None and chosen.quant is None

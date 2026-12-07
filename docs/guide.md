@@ -251,7 +251,7 @@ RelayLM picks the model server from **total** VRAM on GPU 0:
 
 | Hardware | Server | Image | Models |
 |---|---|---|---|
-| NVIDIA, 24 GB VRAM or more | vLLM | `vllm/vllm-openai` | fp16, from the registry |
+| NVIDIA, 24 GB VRAM or more | vLLM | `vllm/vllm-openai` | fp16 or 4-bit AWQ (AWQ needs an Ampere or newer GPU), from the registry |
 | NVIDIA, under 24 GB | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server-cuda` | Qwen3 GGUF, all layers on GPU 0 |
 | No NVIDIA GPU | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server` | Qwen3 GGUF, on the CPU |
 

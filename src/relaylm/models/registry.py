@@ -43,6 +43,10 @@ class ModelSpec:
     gguf_gb: float = 0.0
     # KV heads x head_dim (smaller than hidden_size with grouped-query attention).
     kv_dim: int = 0
+    # Pre-quantized vLLM weights ("awq"), with their measured size on disk:
+    # AWQ keeps embeddings and the LM head in fp16, so params x 0.5 is too low.
+    quant: str | None = None
+    disk_gb: float | None = None
 
     @property
     def bytes_per_param(self) -> float:
@@ -50,6 +54,8 @@ class ModelSpec:
 
     @property
     def weights_gb(self) -> float:
+        if self.disk_gb is not None:
+            return self.disk_gb
         return self.params_b * self.bytes_per_param
 
     @property
@@ -136,6 +142,39 @@ REGISTRY: tuple[ModelSpec, ...] = (
         gguf="Qwen/Qwen3-14B-GGUF/Qwen3-14B-Q4_K_M.gguf",
         gguf_gb=8.38,
         kv_dim=1024,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-4B-AWQ",
+        params_b=4.0,
+        hidden_size=2560,
+        num_layers=36,
+        dtype="int4",
+        min_ram_gb=5.2,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=2.67,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-8B-AWQ",
+        params_b=8.2,
+        hidden_size=4096,
+        num_layers=36,
+        dtype="int4",
+        min_ram_gb=9.3,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=6.1,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-14B-AWQ",
+        params_b=14.8,
+        hidden_size=5120,
+        num_layers=40,
+        dtype="int4",
+        min_ram_gb=14.0,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=9.98,
     ),
     ModelSpec(
         name="mistralai/Mistral-7B-Instruct-v0.3",

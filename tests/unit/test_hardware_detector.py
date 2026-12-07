@@ -151,3 +151,22 @@ class TestMemAvailable:
 
     def test_profile_defaults_available_to_total(self) -> None:
         assert HardwareProfile(ram_gb=16.0, cpu_cores=4).ram_available_gb == 16.0
+
+
+class TestGpuComputeCap:
+    def test_parses_compute_cap(self) -> None:
+        completed = MagicMock(returncode=0, stdout="8.6\n7.5\n", stderr="")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed) as run,
+        ):
+            assert detector._gpu_compute_cap() == 8.6
+        assert "--query-gpu=compute_cap" in run.call_args.args[0]
+
+    def test_compute_cap_none_on_old_driver(self) -> None:
+        completed = MagicMock(returncode=2, stdout="", stderr="not a valid field")
+        with (
+            patch.object(detector, "_nvidia_smi_path", return_value="nvidia-smi"),
+            patch("subprocess.run", return_value=completed),
+        ):
+            assert detector._gpu_compute_cap() is None

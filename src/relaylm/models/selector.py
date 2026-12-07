@@ -25,6 +25,9 @@ MIN_CONTEXT_TOKENS = 16384
 # than vLLM's fp16 weights would.
 VLLM_MIN_VRAM_GB = 24.0
 
+# vLLM's awq_marlin kernels need Ampere (sm80) or newer.
+MIN_AWQ_COMPUTE_CAP = 8.0
+
 Backend = Literal["vllm", "llamacpp"]
 
 
@@ -57,9 +60,16 @@ def select_model(
         return None
 
     budget_gb = free_vram_gb * safety_margin
-    candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
+    cap = hardware.gpu_compute_cap
+    no_awq = cap is not None and cap < MIN_AWQ_COMPUTE_CAP
+    # Bigger model first; at equal size, higher precision first.
+    candidates = sorted(
+        REGISTRY, key=lambda s: (s.params_b, s.bytes_per_param), reverse=True
+    )
     for spec in candidates:
         if spec.min_ram_gb > hardware.ram_gb or tool_parser(spec.name) is None:
+            continue
+        if no_awq and spec.quant == "awq":
             continue
         if spec.min_runtime_gb(min_context) <= budget_gb and is_available(spec):
             return spec
