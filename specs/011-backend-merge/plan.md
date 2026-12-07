@@ -98,28 +98,81 @@ biggest measured gain. Items 8 and 7 must land together to change the
    at `:4000`, then OpenCode `tests/e2e/test_opencode_routing.py`.
 4. CPU laptop: `relaylm setup --yes` and the bench, for item 7 only.
 
-## Merge decision (fill in)
+## Merge decision
 
-| # | Item | Measured gain | Keep? |
-|---|---|---|---|
-| 1 | Drop eager | | |
-| 2 | GQA KV sizing (vLLM) | | |
-| 3 | AWQ on 24 GB+ | | |
-| 4 | Rerun upgrade | | |
-| 5 | Under-3B warning | | |
-| 7 | q8_0 KV | | |
-| 8 | GGUF units + overhead | | |
-| 9 | Fit instead of `-ngl 999` | | |
+Measured on the 3060 Ti unless marked. "Keep?" is a proposal; the PR decides.
 
-## Open questions
+| # | Item | Commit | Measured gain | Keep? |
+|---|---|---|---|---|
+| 1 | Drop eager | 2235df3 | vLLM 4B-AWQ decode 45 → 117 tok/s, same VRAM | Yes |
+| 2 | GQA KV sizing (vLLM) | 2445e1f | Qwen3 KV estimate 2.5x smaller; unit tests. No 24 GB card to check `--max-model-len` against vLLM's report | Yes |
+| 3 | AWQ on 24 GB+ | 190eaca | Unit tests only: 24 GB / 22 GB free → 14B-AWQ (fp16 8B no longer fits at 16k). **Needs a 24 GB card** | Hold until measured, or ship on tests |
+| 4 | Rerun upgrade | c26700d | Unit tests; end-to-end in manual test below | After manual test |
+| 5 | Under-3B warning | a7b279b | Unit tests | Yes |
+| 6 | Gate results doc | 52b8809 (+498a404 on 010-quantized-models) | – | Yes |
+| 7 | q8_0 KV | 2a09a59, 2a5a591 | 8 GB card fits 8B: 70 tok/s, 14k prompt 6.6–7.0 s (4B: ~100 tok/s, 4.6–5.3 s). Cost: ~15% slower on long prompts for the same model. CPU not yet measured | Yes, if the laptop test holds |
+| 8 | GGUF units + overhead | dba5ea8 | Estimates within 0.05–0.3 GiB above measured footprints (0.6B–8B). 8B needs 6.84 GiB free, so the 3060 Ti gets 8B only with a light desktop | Yes |
+| 9 | Fit instead of `-ngl 999` | – (not built) | 8B that fits: 14–20% slower with fit; misfit: mixed (prompt 15 → 11 s, decode after 14k 32 → 24) | No |
 
-- With CUDA graphs, vLLM equals llama.cpp at 4B on 8 GB, and it batches
-  when `--max-num-seqs` > 1. 24 GB is still the right line, because
-  llama.cpp fits 8B on 8 GB and vLLM doesn't (vLLM 8B-AWQ needs ~9.8 GB),
-  but recheck once a 12–16 GB card is measured.
-- Nobody has a 24 GB card to measure items 1–3 on the vLLM side. Hold
-  item 3 until someone does?
+Possible follow-up for 7: use fp16 KV when the chosen model fits with it,
+and q8_0 only to fit a bigger model. That gets back the ~15% for 4B on a
+busy 8 GB card, but the argument builder would need the free-memory figure.
+
+## Manual test
+
+### This PC (RTX 3060 Ti 8 GB, Windows, Docker Desktop)
+
+Close GPU-heavy apps first, and note free VRAM (`nvidia-smi`).
+
+1. `uv run relaylm setup --yes`. Expect: `Backend: llama.cpp (GPU 0 has 8.0 GB < 24 GB VRAM)`,
+   `Qwen/Qwen3-8B` if free VRAM ≥ 6.84 GiB, else `Qwen/Qwen3-4B`; image
+   `llama.cpp:server-cuda`. The old vLLM container (if any) is replaced.
+2. `docker inspect relaylm-...` args include `-ctk q8_0 -ctv q8_0 -ngl 999 -c 16384`.
+   `nvidia-smi`: no more than total VRAM, and the speed below matches the table,
+   so nothing spilled into system RAM.
+3. Through the router (`http://127.0.0.1:4000/v1`, key from the config):
+   a short chat with model `local`, the same with `relaylm-auto`, and a
+   request with `tools` that returns `tool_calls`.
+4. OpenCode: `uv run pytest tests/e2e/test_opencode_routing.py`, then one
+   real agent turn. The first turn should start answering in about 10 s.
+5. Rerun: `uv run relaylm setup --yes` again. Expect "keeping the configured
+   model" and reuse of the container. If step 1 picked 4B, close more apps
+   and rerun: it should switch to 8B (item 4).
+6. Optional, item 1: the vLLM path can only be forced with the bench script
+   (`bench/run_vllm.sh`), since setup sends 8 GB cards to llama.cpp.
+
+### Linux laptop (no GPU, i7-7600U, 4 threads, 14 GB RAM)
+
+1. `git fetch && git checkout 011-backend-merge`, `uv sync --extra dev`,
+   `uv run pytest tests/unit -q`.
+2. `uv run relaylm setup --yes`. Expect `Backend: llama.cpp (no NVIDIA GPU)`,
+   `Qwen/Qwen3-4B` (cap: 4 threads), image `llama.cpp:server`, args with
+   `-ctk q8_0 -ctv q8_0` and no `-ngl`. With fewer than ~4.4 GB available
+   it picks 1.7B and prints the under-3B warning.
+3. `podman logs <id>`: the server starts with the q8_0 cache (look for
+   `type_k = 'q8_0'`, and no error about flash attention, which a quantized
+   V cache needs).
+4. Speed vs the 010-cpu-backend numbers (~18 tok/s prompt, ~6 tok/s
+   decode short, ~2.7 after 4k), against RelayLM's own server (no `big`
+   arg: a 14k prompt takes ~15 min on CPU; this run takes ~6 min):
+   `python3 specs/011-backend-merge/bench/bench.py http://127.0.0.1:8000 local laptop`
+   (use the port `setup` printed). Pass: decode not below ~6 tok/s, and
+   `free -g` shows about 1 GB more available than with the fp16 cache.
+5. Router chat, `tools` request, and rerun as on the PC (steps 3 and 5).
 
 ## Results
 
-(append bench rows here as items land)
+Same box and method as the baseline. Free VRAM 6.7–6.9 GiB.
+
+| Run | Decode | 4k prompt, total | 14k prompt, total | Decode after 14k | VRAM used |
+|---|---|---|---|---|---|
+| vLLM 4B-AWQ, CUDA graphs (item 1) | 117 | 1.7 s | 4.9 s | – | 6.86 GB |
+| llama.cpp 4B, q8_0 KV, `-ngl 999` (item 7) | 97 | 2.0 s | 5.3 s | 55 | 5.2 GB |
+| llama.cpp 8B, q8_0 KV, `-ngl 999` (item 7) | 70 | 2.8 s | 6.6 s | 48 | 7.2 GB |
+| llama.cpp 4B, q8_0 KV, `-fitt 256` (item 9) | 112 | 1.7 s | 5.3 s | 61 | 5.1 GB |
+| llama.cpp 8B, q8_0 KV, `-fitt 256` (item 9) | 60 | 3.2 s | 8.4 s | 39 | 7.3 GB |
+| llama.cpp 8B, fp16 KV, `-fitt 256` (item 9, misfit) | 48 | 8.0 s | 11.3 s | 24 | 7.8 GB |
+
+Footprints for item 8 (VRAM used after load minus before, 16k context, GiB):
+0.6B 2.53 / 1.80, 1.7B 3.68 / 2.91, 4B 4.79 / 3.79, 8B – / 5.8–6.1
+(fp16 KV / q8_0 KV). The desktop's own use moved by up to 0.3 GB between runs.
