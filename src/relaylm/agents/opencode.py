@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from relaylm.agents import jsonfile
-from relaylm.router.litellm import AUTO_MODEL
+from relaylm.models.selector import MIN_CONTEXT_TOKENS
+from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL
 from relaylm.schemas.autoconfig import AgentConfigResult
 
 NAME = "opencode"
@@ -28,12 +29,22 @@ def config_path() -> Path:
     return base / "opencode.json"
 
 
+# The local model's window, so OpenCode compacts before it overflows. Auto
+# may route to the local model, so it gets the same limit.
+# shortcut: assumes setup's default context; read the saved --max-model-len
+# if users start changing it.
+_LIMIT = {"context": MIN_CONTEXT_TOKENS, "output": 4096}
+
+
 def provider_block(url: str, key: str) -> dict[str, Any]:
     return {
         "npm": "@ai-sdk/openai-compatible",
         "name": "RelayLM",
         "options": {"baseURL": url, "apiKey": key},
-        "models": {AUTO_MODEL: {"name": "RelayLM auto"}},
+        "models": {
+            AUTO_MODEL: {"name": "RelayLM auto", "limit": _LIMIT},
+            LOCAL_MODEL: {"name": "RelayLM local", "limit": _LIMIT},
+        },
     }
 
 
