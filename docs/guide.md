@@ -259,7 +259,8 @@ With llama.cpp, RelayLM uses the official Qwen3 GGUF builds from Hugging
 Face (`Q8_0` for 0.6B/1.7B, `Q4_K_M` for 4B/8B/14B). It picks the largest
 one whose file plus a 16,384-token KV cache fits in 90% of free VRAM — or,
 without a GPU, 90% of *available* RAM. The KV cache is stored in 8 bits,
-which halves its size at no measurable cost in speed. `--models` accepts
+which halves its size so a bigger model fits; long prompts run about 15%
+slower than with a 16-bit cache. `--models` accepts
 only those Qwen3 models on llama.cpp. `--gpu-memory-util` and
 `--max-num-seqs` are vLLM-only.
 
