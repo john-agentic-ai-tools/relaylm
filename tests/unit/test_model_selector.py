@@ -139,6 +139,17 @@ class TestSelectGguf:
         assert chosen16 is not None and chosen16.name == "Qwen/Qwen3-14B"
         assert chosen8 is not None and chosen8.name == "Qwen/Qwen3-4B"
 
+    def test_8b_on_8gb_card_with_idle_desktop(self) -> None:
+        # RTX 3060 Ti with ~1.1 GB used by the desktop (q8_0 KV cache).
+        hp = _hardware(free_vram=6.9, total_vram=8.0)
+        chosen = select_model(hp, backend="llamacpp")
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-8B"
+
+    def test_14b_on_12gb_card(self) -> None:
+        hp = _hardware(free_vram=11.0, total_vram=12.0)
+        chosen = select_model(hp, backend="llamacpp")
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-14B"
+
     def test_only_gguf_models(self) -> None:
         seen: list[str] = []
         select_model(

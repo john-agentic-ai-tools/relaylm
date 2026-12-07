@@ -179,6 +179,9 @@ def build_llamacpp_args(
         "--jinja",
         # Qwen3 thinks before answering by default; far too slow on CPU.
         "--reasoning-budget", "0",
+        # 8-bit KV cache: half the memory, so 8 GB cards fit 8B (011 plan).
+        "-ctk", "q8_0",
+        "-ctv", "q8_0",
     ]  # fmt: skip
     if gpu:
         args += ["-ngl", "999"]  # every layer on the GPU

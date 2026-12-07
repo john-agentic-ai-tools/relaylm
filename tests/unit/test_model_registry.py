@@ -103,11 +103,13 @@ class TestHeuristicSpec:
 
 
 class TestGgufSizing:
-    # VRAM footprint measured on an RTX 3060 Ti, 16k context (011 plan), GiB.
+    # VRAM footprint measured on an RTX 3060 Ti, 16k context, q8_0 KV cache
+    # (011 plan), GiB.
     MEASURED = {
-        "Qwen/Qwen3-0.6B": 2.53,
-        "Qwen/Qwen3-1.7B": 3.68,
-        "Qwen/Qwen3-4B": 4.79,
+        "Qwen/Qwen3-0.6B": 1.80,
+        "Qwen/Qwen3-1.7B": 2.91,
+        "Qwen/Qwen3-4B": 3.79,
+        "Qwen/Qwen3-8B": 5.96,
     }
 
     def test_estimate_covers_measurement_without_wasting_much(self) -> None:

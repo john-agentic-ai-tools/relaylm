@@ -258,10 +258,21 @@ RelayLM picks the model server from **total** VRAM on GPU 0:
 With llama.cpp, RelayLM uses the official Qwen3 GGUF builds from Hugging
 Face (`Q8_0` for 0.6B/1.7B, `Q4_K_M` for 4B/8B/14B). It picks the largest
 one whose file plus a 16,384-token KV cache fits in 90% of free VRAM — or,
-without a GPU, 90% of *available* RAM. `--models` accepts only those Qwen3
-models on llama.cpp. `--gpu-memory-util` and `--max-num-seqs` are vLLM-only.
+without a GPU, 90% of *available* RAM. The KV cache is stored in 8 bits,
+which halves its size at no measurable cost in speed. `--models` accepts
+only those Qwen3 models on llama.cpp. `--gpu-memory-util` and
+`--max-num-seqs` are vLLM-only.
 
-Typical picks: 8 GB card → Qwen3-4B, 12 GB → Qwen3-8B, 16 GB → Qwen3-14B.
+| Free VRAM | Model |
+|---|---|
+| ~4.4–6.8 GB | Qwen3-4B |
+| ~6.8–10.8 GB | Qwen3-8B |
+| ~10.8 GB+ | Qwen3-14B |
+
+An 8 GB card gets 8B when the desktop uses little VRAM (about 1.1 GB or
+less), otherwise 4B: close other GPU apps before setup for the bigger model.
+A 12 GB or 16 GB card gets 14B. On an RTX 3060 Ti 8 GB, 8B writes about 70
+tokens/s and reads a 14k-token agent prompt in about 7 s.
 
 **Upgrading with a card under 24 GB:** re-running `relaylm setup` replaces
 your vLLM container with llama.cpp (it asks first unless you pass `--yes`).

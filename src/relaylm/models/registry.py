@@ -90,7 +90,8 @@ class ModelSpec:
         return self.gguf_gb * 1e9 / 1024**3
 
     def gguf_kv_gb(self, context_tokens: int) -> float:
-        return self.kv_bytes_per_token * context_tokens / 1024**3
+        # llama.cpp runs with a q8_0 KV cache: 34 bytes per 32 values.
+        return self.kv_bytes_per_token * 17 / 32 * context_tokens / 1024**3
 
     def gguf_runtime_gb(self, context_tokens: int) -> float:
         return (
