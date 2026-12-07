@@ -297,7 +297,7 @@ def setup(
     primary = selected_specs[0]
     if llamacpp:
         typer.echo(
-            f"  weights: {primary.gguf_gb:.1f} GB ({primary.params_b}B params, "
+            f"  weights: {primary.gguf_weights_gb:.1f} GB ({primary.params_b}B params, "
             f"{primary.gguf_quant} GGUF)"
         )
     else:

@@ -187,8 +187,8 @@ def build_llamacpp_args(
         util=0.0,
         max_model_len=ctx,
         max_num_seqs=1,
-        weights_gb=primary.gguf_gb,
-        overhead_gb=primary.gguf_runtime_gb(0) - primary.gguf_gb,
+        weights_gb=primary.gguf_weights_gb,
+        overhead_gb=primary.gguf_runtime_gb(0) - primary.gguf_weights_gb,
         kv_budget_gb=primary.gguf_kv_gb(ctx),
     )
 

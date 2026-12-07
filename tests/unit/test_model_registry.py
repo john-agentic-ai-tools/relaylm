@@ -100,3 +100,24 @@ class TestHeuristicSpec:
     def test_dtype_defaults_to_fp16(self) -> None:
         m = heuristic_spec("someone/Foo-7B")
         assert m.dtype == "fp16"
+
+
+class TestGgufSizing:
+    # VRAM footprint measured on an RTX 3060 Ti, 16k context (011 plan), GiB.
+    MEASURED = {
+        "Qwen/Qwen3-0.6B": 2.53,
+        "Qwen/Qwen3-1.7B": 3.68,
+        "Qwen/Qwen3-4B": 4.79,
+    }
+
+    def test_estimate_covers_measurement_without_wasting_much(self) -> None:
+        for name, measured in self.MEASURED.items():
+            spec = find(name)
+            assert spec is not None
+            estimate = spec.gguf_runtime_gb(16384)
+            assert measured <= estimate <= measured + 0.5, name
+
+    def test_gguf_size_is_converted_to_gib(self) -> None:
+        spec = find("Qwen/Qwen3-8B")
+        assert spec is not None
+        assert spec.gguf_weights_gb < spec.gguf_gb  # 4.68 GB = 4.36 GiB

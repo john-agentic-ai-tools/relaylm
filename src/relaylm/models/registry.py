@@ -24,8 +24,9 @@ _BYTES_PER_PARAM: dict[str, float] = {
 _CUDA_CONTEXT_GB = 0.5
 # Empirical activation/scratch overhead during a profile pass.
 _ACTIVATION_OVERHEAD_FRACTION = 0.15
-# llama.cpp compute buffers + process, on top of the GGUF file and KV cache.
-_LLAMACPP_OVERHEAD_GB = 0.5
+# llama.cpp compute buffers + CUDA context, on top of the GGUF file and KV
+# cache, in GiB. Measured 0.2-0.6 on an RTX 3060 Ti (0.6B to 8B, 16k context).
+_LLAMACPP_OVERHEAD_GB = 0.6
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,8 @@ class ModelSpec:
     num_layers: int
     dtype: str = "fp16"
     min_ram_gb: float = 8.0
-    # llama.cpp build: "<repo>/<file>.gguf" and its size on Hugging Face.
+    # llama.cpp build: "<repo>/<file>.gguf" and its size on Hugging Face
+    # (decimal GB, as the site lists it).
     gguf: str | None = None
     gguf_gb: float = 0.0
     # KV heads x head_dim (smaller than hidden_size with grouped-query attention).
@@ -82,11 +84,20 @@ class ModelSpec:
         # "Qwen3-4B-Q4_K_M.gguf" -> "Q4_K_M"
         return (self.gguf or "").removesuffix(".gguf").rsplit("-", 1)[-1]
 
+    @property
+    def gguf_weights_gb(self) -> float:
+        # GiB, like the VRAM and RAM figures it is compared with.
+        return self.gguf_gb * 1e9 / 1024**3
+
     def gguf_kv_gb(self, context_tokens: int) -> float:
         return self.kv_bytes_per_token * context_tokens / 1024**3
 
     def gguf_runtime_gb(self, context_tokens: int) -> float:
-        return self.gguf_gb + self.gguf_kv_gb(context_tokens) + _LLAMACPP_OVERHEAD_GB
+        return (
+            self.gguf_weights_gb
+            + self.gguf_kv_gb(context_tokens)
+            + _LLAMACPP_OVERHEAD_GB
+        )
 
 
 # Curated registry. Numbers verified against published HF config.json
