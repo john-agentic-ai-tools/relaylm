@@ -41,14 +41,26 @@ _PROGRESS_THROTTLE_SECONDS = 5.0
 _WAIT_LOG_MAX_CHARS = 90
 
 
-def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
-    """Start or refresh the LiteLLM router; return its URL, or None on failure."""
+def _start_router(
+    rt: str, router_port: int, local_model: str
+) -> tuple[str, dict[str, int]] | None:
+    """Start or refresh the LiteLLM router. Return its URL and the context
+    windows to save under ``router`` (``context``: local model, ``auto_context``:
+    what relaylm-auto can take), or None on failure."""
     from relaylm.config.loader import load_config
-    from relaylm.router.litellm import LiteLLMManager, router_inputs
+    from relaylm.container.vllm import running_context
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+    from relaylm.router.litellm import (
+        LiteLLMManager,
+        cloud_models,
+        cloud_window,
+        router_inputs,
+    )
 
     mgr = LiteLLMManager(rt, port=router_port)
     try:
-        litellm_config, env = router_inputs(local_model, load_config())
+        context = running_context(rt)
+        litellm_config, env = router_inputs(local_model, load_config(), context)
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -59,7 +71,14 @@ def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
             err=True,
         )
         return None
-    return mgr.endpoint_url
+    local = context or MIN_CONTEXT_TOKENS
+    clouds = cloud_models(litellm_config)
+    auto = (
+        cloud_window(mgr.endpoint_url, env["LITELLM_MASTER_KEY"], clouds)
+        if clouds
+        else local
+    )
+    return mgr.endpoint_url, {"context": local, "auto_context": auto}
 
 
 providers_app = typer.Typer(help="Manage external AI providers")
@@ -114,6 +133,9 @@ def setup(
     from relaylm.models.registry import REGISTRY, ModelSpec
     from relaylm.models.registry import find as find_spec
     from relaylm.models.selector import (
+        AGENT_MIN_PARAMS_B,
+        LOCAL_ONLY_CONTEXT_TOKENS,
+        MIN_CONTEXT_TOKENS,
         VLLM_MIN_VRAM_GB,
         pick_backend,
         resolve_specs,
@@ -122,7 +144,7 @@ def setup(
         validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
-    from relaylm.router.litellm import ROUTERS
+    from relaylm.router.litellm import ROUTERS, has_cloud_provider
 
     if router not in ROUTERS:
         typer.echo(
@@ -180,6 +202,18 @@ def setup(
     typer.echo(f"Backend: {label} ({why})")
     if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
         typer.echo("Note: llama.cpp ignores --gpu-memory-util and --max-num-seqs.")
+    # Without a cloud provider every prompt runs locally, and agents need room
+    # to edit code: prefer a 32k context over a bigger model.
+    contexts = [MIN_CONTEXT_TOKENS]
+    if max_model_len is None and (
+        router == "none" or not has_cloud_provider(load_config())
+    ):
+        contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
+        typer.echo(
+            "No cloud provider: sizing the local model for a "
+            f"{LOCAL_ONLY_CONTEXT_TOKENS // 1024}k context, so agents have room "
+            "to edit code."
+        )
 
     def _probe(spec: ModelSpec) -> tuple[str, str]:
         """(repo, access) for the file the backend will download."""
@@ -205,6 +239,7 @@ def setup(
             "Set HF_TOKEN in your environment to authenticate."
         )
 
+    select_hw = hardware
     if models:
         model_list = [m.strip() for m in models.split(",")]
         invalid = validate_models(model_list)
@@ -265,7 +300,6 @@ def setup(
             typer.echo(f"{label} is already running; keeping the configured model.")
             selected_specs = [current]
         else:
-            select_hw = hardware
             if held is not None:
                 # What our own container holds is ours to reuse.
                 select_hw = copy.copy(hardware)
@@ -290,8 +324,20 @@ def setup(
                     return False
                 return True
 
-            chosen = select_model(select_hw, backend=backend, is_available=_available)
-            for name in skipped:
+            chosen = None
+            for ctx in contexts:
+                # The bigger context only for a model agents can use.
+                floor = AGENT_MIN_PARAMS_B if ctx > MIN_CONTEXT_TOKENS else 0.0
+
+                def _usable(spec: ModelSpec, floor: float = floor) -> bool:
+                    return spec.params_b >= floor and _available(spec)
+
+                chosen = select_model(
+                    select_hw, backend=backend, min_context=ctx, is_available=_usable
+                )
+                if chosen is not None:
+                    break
+            for name in dict.fromkeys(skipped):
                 typer.echo(
                     f"Skipping {name}: gated model, your account has no access. "
                     f"Accept the license at https://huggingface.co/{name} "
@@ -329,7 +375,7 @@ def setup(
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
-    if primary.params_b < 3:
+    if primary.params_b < AGENT_MIN_PARAMS_B:
         typer.echo(
             f"Warning: {primary.name} has under 3B parameters, so coding agents "
             "will often fail to call tools. For agent work, add a cloud provider "
@@ -347,9 +393,20 @@ def setup(
         )
 
     use_gpu = hardware.has_nvidia_gpu
+    context = max_model_len
+    # vLLM fills its memory budget with context by itself; llama.cpp needs -c.
+    if llamacpp and len(contexts) > 1:
+        fits = select_model(
+            select_hw,
+            backend=backend,
+            min_context=contexts[0],
+            is_available=lambda s: s.name == primary.name,
+        )
+        if fits is not None:
+            context = contexts[0]
     overrides = VLLMOverrides(
         gpu_memory_utilization=gpu_memory_util,
-        max_model_len=max_model_len,
+        max_model_len=context,
         max_num_seqs=max_num_seqs,
     )
     total_vram_gb = hardware.primary_gpu_vram_gb
@@ -498,10 +555,10 @@ def setup(
         LiteLLMManager(rt, port=router_port).remove()
     else:
         typer.echo("Starting prompt router (LiteLLM)...")
-        router_url = _start_router(rt, router_port, selected_specs[0].name)
-        if router_url is None:
+        started = _start_router(rt, router_port, selected_specs[0].name)
+        if started is None:
             raise typer.Exit(code=1)
-        endpoint = router_url
+        endpoint, windows = started
 
     create_backup()
     config = load_config()
@@ -515,6 +572,8 @@ def setup(
         "port": port if router == "none" else router_port,
         "vllm_port": port,
     }
+    if router != "none":
+        config["router"].update(windows)
     save_config(config)
 
     from relaylm.agents.detector import run_autoconfig
@@ -575,7 +634,7 @@ def add(
     ProviderManager().add_provider(name, resolved_key, base_url, model)
     typer.echo(f"Provider '{name}' configured.")
 
-    from relaylm.config.loader import load_config
+    from relaylm.config.loader import load_config, save_config
 
     config = load_config()
     router_cfg = config.get("router", {})
@@ -589,11 +648,19 @@ def add(
         # Keys are not in the reuse signature, so a rotated key needs a new
         # container.
         LiteLLMManager(rt, port=router_port).remove()
-        url = _start_router(rt, router_port, models[0]["name"])
-        if url is None:
+        started = _start_router(rt, router_port, models[0]["name"])
+        if started is None:
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
             raise typer.Exit(code=1)
+        url, windows = started
+        config = load_config()
+        config["router"].update(windows)
+        save_config(config)
         typer.echo(f"Router updated at {url}")
+        from relaylm.agents.detector import run_autoconfig
+
+        # relaylm-auto's window just changed; agents need the new limit.
+        typer.echo(run_autoconfig().summary)
 
 
 @providers_app.command()

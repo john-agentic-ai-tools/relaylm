@@ -7,7 +7,7 @@ from typing import Any
 
 from relaylm.agents import jsonfile
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
-from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL
+from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL, OUTPUT_RESERVE_TOKENS
 from relaylm.schemas.autoconfig import AgentConfigResult
 
 NAME = "opencode"
@@ -29,31 +29,54 @@ def config_path() -> Path:
     return base / "opencode.json"
 
 
-# The local model's window, so OpenCode compacts before it overflows. Auto
-# may route to the local model, so it gets the same limit.
-# shortcut: assumes setup's default context; read the saved --max-model-len
-# if users start changing it.
-_LIMIT = {"context": MIN_CONTEXT_TOKENS, "output": 4096}
+LOCAL = f"{PROVIDER}/{LOCAL_MODEL}"
 
 
-def provider_block(url: str, key: str) -> dict[str, Any]:
+def provider_block(
+    url: str,
+    key: str,
+    context: int = MIN_CONTEXT_TOKENS,
+    auto_context: int = MIN_CONTEXT_TOKENS,
+) -> dict[str, Any]:
+    """Each model's window, so OpenCode compacts before it overflows: the
+    local model's, and for auto the cloud's (it sends long prompts there)."""
+
+    def limit(window: int) -> dict[str, int]:
+        return {"context": window, "output": OUTPUT_RESERVE_TOKENS}
+
     return {
         "npm": "@ai-sdk/openai-compatible",
         "name": "RelayLM",
         "options": {"baseURL": url, "apiKey": key},
         "models": {
-            AUTO_MODEL: {"name": "RelayLM auto", "limit": _LIMIT},
-            LOCAL_MODEL: {"name": "RelayLM local", "limit": _LIMIT},
+            AUTO_MODEL: {"name": "RelayLM auto", "limit": limit(auto_context)},
+            LOCAL_MODEL: {"name": "RelayLM local", "limit": limit(context)},
         },
     }
 
 
-def apply(url: str, key: str, set_default: bool = False) -> AgentConfigResult:
+def _ours(value: object) -> bool:
+    return value is None or str(value).startswith(f"{PROVIDER}/")
+
+
+def apply(
+    url: str,
+    key: str,
+    set_default: bool = False,
+    context: int = MIN_CONTEXT_TOKENS,
+    auto_context: int = MIN_CONTEXT_TOKENS,
+) -> AgentConfigResult:
+    """Add the provider. Unless the user picked other models: default to auto
+    when it can reach a cloud model (else local), and use local for titles."""
     path = config_path()
     data = jsonfile.read(path)
-    wanted: dict[str, Any] = {"provider": {PROVIDER: provider_block(url, key)}}
-    if set_default:
-        wanted["model"] = DEFAULT_MODEL
+    block = provider_block(url, key, context, auto_context)
+    wanted: dict[str, Any] = {"provider": {PROVIDER: block}}
+    default = DEFAULT_MODEL if auto_context > context else LOCAL
+    if set_default or _ours((data or {}).get("model")):
+        wanted["model"] = DEFAULT_MODEL if set_default else default
+    if _ours((data or {}).get("small_model")):
+        wanted["small_model"] = LOCAL
     if data is None:
         return AgentConfigResult(
             agent=NAME,
@@ -63,8 +86,9 @@ def apply(url: str, key: str, set_default: bool = False) -> AgentConfigResult:
         )
     new = {"$schema": "https://opencode.ai/config.json", **data}
     new["provider"] = {**data.get("provider", {}), **wanted["provider"]}
-    if set_default:
-        new["model"] = DEFAULT_MODEL
+    for k in ("model", "small_model"):
+        if k in wanted:
+            new[k] = wanted[k]
     if new == data:
         return AgentConfigResult(agent=NAME, status="unchanged", path=path)
     saved = jsonfile.write(path, new, NAME)
@@ -77,6 +101,7 @@ def remove(path: Path) -> None:
     if not data:
         return
     data.get("provider", {}).pop(PROVIDER, None)
-    if data.get("model") == DEFAULT_MODEL:
-        del data["model"]
+    for k in ("model", "small_model"):
+        if k in data and _ours(data[k]):
+            del data[k]
     jsonfile.write(path, data, NAME)

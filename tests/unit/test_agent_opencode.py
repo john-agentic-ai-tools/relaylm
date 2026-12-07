@@ -28,7 +28,8 @@ def test_creates_new_file(home):
     data = json.loads(r.path.read_text())
     assert r.path == _cfg(home) / "opencode.json"
     assert data["provider"]["relaylm"] == opencode.provider_block(URL, KEY)
-    assert "model" not in data
+    # No cloud (auto window = local window): default to local, titles too.
+    assert data["model"] == data["small_model"] == "relaylm/local"
 
 
 def test_keeps_other_providers_and_keys_and_backs_up(home):
@@ -137,3 +138,28 @@ def test_provider_offers_local_with_context_limit() -> None:
     for m in models.values():
         assert m["limit"]["context"] == 16384
         assert m["limit"]["output"] < m["limit"]["context"]
+
+
+def test_limits_and_default_follow_the_windows(home):
+    r = opencode.apply(URL, KEY, context=32768, auto_context=1_000_000)
+    data = json.loads(r.path.read_text())
+    models = data["provider"]["relaylm"]["models"]
+    assert models["local"]["limit"]["context"] == 32768
+    assert models["relaylm-auto"]["limit"]["context"] == 1_000_000
+    assert data["model"] == "relaylm/relaylm-auto"
+    assert data["small_model"] == "relaylm/local"
+
+
+def test_user_models_are_kept(home):
+    path = _cfg(home) / "opencode.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"model": "x/y", "small_model": "x/tiny"}')
+    opencode.apply(URL, KEY, auto_context=1_000_000)
+    data = json.loads(path.read_text())
+    assert data["model"] == "x/y" and data["small_model"] == "x/tiny"
+
+
+def test_our_default_moves_with_cloud(home):
+    opencode.apply(URL, KEY)  # no cloud: local
+    r = opencode.apply(URL, KEY, auto_context=1_000_000)
+    assert json.loads(r.path.read_text())["model"] == "relaylm/relaylm-auto"

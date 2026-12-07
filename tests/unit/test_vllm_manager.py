@@ -773,3 +773,22 @@ def test_llamacpp_signature_covers_reasoning_env() -> None:
     mgr = vllm.VLLMManager(runtime="docker", backend="llamacpp", gpu=True)
     assert QWEN4B is not None
     assert "LLAMA_ARG_REASONING=off" in mgr._backend_args([QWEN4B], True)
+
+
+class TestRunningContext:
+    def _ctx(self, rows: list[tuple[str, str, str]], args: list[str]) -> int | None:
+        with (
+            patch.object(vllm, "list_managed_containers", return_value=rows),
+            patch.object(vllm, "container_args", return_value=args),
+        ):
+            return vllm.running_context("docker")
+
+    def test_llamacpp_and_vllm_flags(self) -> None:
+        running = [("id", "running", "sig")]
+        assert self._ctx(running, ["--hf-file", "f", "-c", "32768"]) == 32768
+        assert self._ctx(running, ["--model", "m", "--max-model-len", "9000"]) == 9000
+
+    def test_none_when_not_running_or_unreadable(self) -> None:
+        assert self._ctx([("id", "exited", "sig")], ["-c", "16384"]) is None
+        assert self._ctx([("id", "running", "sig")], ["-c"]) is None
+        assert self._ctx([("id", "running", "sig")], []) is None

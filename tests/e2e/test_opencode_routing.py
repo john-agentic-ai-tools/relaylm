@@ -40,6 +40,9 @@ PORT = 4011  # not the default 4000, so a real router's port stays free
 NET = "relaylm-e2e"  # own network: a real vLLM on "relaylm" is never touched
 STUB_IMAGE = "python:3.12-alpine"
 STUB = Path(__file__).with_name("stub_backend.py")
+CONTEXT = 16384
+# A "simple" prompt longer than the local limit (~11k tokens).
+LONG_SIMPLE = "Reply with the single word hello. " + "The sky is blue today. " * 3000
 
 SIMPLE = "Reply with the single word hello."
 CUSTOM_WORD = "flibbertigibbet"  # user-added keyword, not in the defaults
@@ -92,7 +95,9 @@ def router_key() -> Iterator[str]:
     config = load_config()
     config["routing"] = {"complex_keywords": [*DEFAULT_COMPLEX_KEYWORDS, CUSTOM_WORD]}
     save_config(config)
-    cfg, env = litellm.router_inputs("stub-local", load_config())
+    # Same window setup gives a real local model, so OpenCode's own prompt
+    # (~9k tokens) must still fit under the local limit.
+    cfg, env = litellm.router_inputs("stub-local", load_config(), CONTEXT)
     mgr = litellm.LiteLLMManager(RT, port=PORT)
     try:
         cid, _ = mgr.reconcile(cfg, env)
@@ -104,6 +109,8 @@ def router_key() -> Iterator[str]:
                 logs = _docker("logs", cid)
                 print("\n--- router logs ---\n" + logs.stdout + logs.stderr)
         mgr.remove()
+        # Later tests share this config: don't leave a cloud provider behind.
+        ProviderManager().remove_provider("openai")
         _docker("rm", "-f", stub_id)
         _docker("network", "rm", NET)
         mp.undo()
@@ -229,3 +236,32 @@ def test_complex_prompt_routes_cloud(router_key: str, tmp_path: Path) -> None:
 def test_user_configured_keyword_routes_cloud(router_key: str, tmp_path: Path) -> None:
     out = _opencode(f"Say the word {CUSTOM_WORD} back to me.", router_key, tmp_path)
     assert "ROUTED-CLOUD" in out, out[-3000:]
+
+
+def _chat(key: str, model: str, content: str) -> urllib.request.Request:
+    return urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/v1/chat/completions",
+        data=json.dumps(
+            {"model": model, "messages": [{"role": "user", "content": content}]}
+        ).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+
+
+def test_long_simple_prompt_overflows_to_cloud(router_key: str) -> None:
+    with urllib.request.urlopen(
+        _chat(router_key, litellm.AUTO_MODEL, LONG_SIMPLE), timeout=60
+    ) as resp:
+        body = resp.read().decode()
+        assert resp.headers["x-litellm-model-name"] == "openai/stub-cloud"
+    assert "ROUTED-CLOUD" in body
+
+
+def test_long_prompt_to_local_is_refused(router_key: str) -> None:
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(
+            _chat(router_key, litellm.LOCAL_MODEL, LONG_SIMPLE), timeout=60
+        )
+    body = err.value.read().decode()
+    assert err.value.code == 400, body
+    assert "ROUTED-CLOUD" not in body

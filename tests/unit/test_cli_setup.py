@@ -48,6 +48,7 @@ def _run(
     access: str | Callable[[str, str | None], str] = "ok",
     router: MagicMock | None = None,
     autoconfig: MagicMock | None = None,
+    cloud: bool = False,
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
     router = router or _router()
@@ -58,6 +59,8 @@ def _run(
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
+        patch("relaylm.container.vllm.running_context", return_value=16384),
+        patch("relaylm.router.litellm.has_cloud_provider", return_value=cloud),
         patch(
             "relaylm.agents.detector.run_autoconfig",
             autoconfig or MagicMock(return_value=MagicMock(summary="agents")),
@@ -76,6 +79,8 @@ def test_setup_uses_port_and_saves_it() -> None:
     assert saved["vllm_port"] == 9000
     assert saved["type"] == "litellm"
     assert saved["port"] == 4000
+    # No cloud provider: auto can only use the local window.
+    assert saved["context"] == saved["auto_context"] == 16384
 
 
 def test_setup_starts_router_by_default() -> None:
@@ -324,7 +329,7 @@ def test_rerun_counts_our_container_and_switches_to_bigger() -> None:
     save_config({"models": [{"name": "Qwen/Qwen3-4B"}]})
     manager = _manager([ManagedContainer("cid", "running", "sig")])
     manager.held_memory_gb.return_value = 3.97
-    result, _ = _run([], manager, hw=_card_8gb(2.9))
+    result, _ = _run([], manager, hw=_card_8gb(2.9), cloud=True)
     assert result.exit_code == 0, result.output
     specs = manager.reconcile.call_args.kwargs["specs"]
     assert [s.name for s in specs] == ["Qwen/Qwen3-8B"]
@@ -348,7 +353,7 @@ def test_rerun_on_cpu_counts_container_ram() -> None:
     manager = _manager([ManagedContainer("cid", "running", "sig")])
     manager.held_memory_gb.return_value = 3.1
     hw = HardwareProfile(ram_gb=14.0, cpu_cores=4, ram_available_gb=2.0)
-    result, _ = _run([], manager, hw=hw)
+    result, _ = _run([], manager, hw=hw, cloud=True)
     assert result.exit_code == 0, result.output
     specs = manager.reconcile.call_args.kwargs["specs"]
     assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]
@@ -382,3 +387,58 @@ def test_no_warning_for_4b() -> None:
     result, _ = _run(["--models", "Qwen/Qwen3-4B"], _manager())
     assert result.exit_code == 0, result.output
     assert "under 3B" not in result.output
+
+
+def _context(manager: MagicMock) -> int | None:
+    return manager.reconcile.call_args.kwargs["overrides"].max_model_len
+
+
+def test_local_only_sizes_for_32k_context() -> None:
+    # RTX 3060 Ti, no cloud key: 8B fits only at 16k, 4B fits at 32k.
+    manager = _manager()
+    result, _ = _run([], manager, hw=_card_8gb(6.9))
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B"
+    assert _context(manager) == 32768
+    assert "32k context" in result.output
+
+
+def test_with_cloud_keeps_16k_sizing() -> None:
+    manager = _manager()
+    result, _ = _run([], manager, hw=_card_8gb(6.9), cloud=True)
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-8B"
+    assert _context(manager) is None  # llama.cpp default, 16384
+
+
+def test_local_only_falls_back_to_16k_when_nothing_fits_32k() -> None:
+    # 4.5 GB free: 4B fits at 16k (3.97 GiB) but not at 32k (5.16).
+    manager = _manager()
+    result, _ = _run([], manager, hw=_card_8gb(4.5))
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B"
+    assert _context(manager) is None
+
+
+def test_router_none_counts_as_local_only() -> None:
+    manager = _manager()
+    result, _ = _run(["--router", "none"], manager, hw=_card_8gb(6.9), cloud=True)
+    assert result.exit_code == 0, result.output
+    assert _context(manager) == 32768
+
+
+def test_explicit_max_model_len_wins() -> None:
+    manager = _manager()
+    result, _ = _run(["--max-model-len", "8192"], manager, hw=_card_8gb(6.9))
+    assert result.exit_code == 0, result.output
+    assert _context(manager) == 8192
+    assert "32k context" not in result.output
+
+
+def test_cpu_laptop_local_only_gets_4b_at_32k() -> None:
+    manager = _manager()
+    hw = HardwareProfile(ram_gb=14.0, cpu_cores=4, ram_available_gb=9.0)
+    result, _ = _run([], manager, hw=hw)
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B"
+    assert _context(manager) == 32768

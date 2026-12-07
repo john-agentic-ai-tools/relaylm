@@ -225,6 +225,21 @@ def compute_config_signature(
     return hashlib.sha1(blob, usedforsecurity=False).hexdigest()[:12]
 
 
+def running_context(runtime: str) -> int | None:
+    """Context window of our running model server, read from its arguments."""
+    for cid, status, _ in list_managed_containers(runtime):
+        if status != "running":
+            continue
+        args = container_args(runtime, cid)
+        for flag in ("-c", "--max-model-len"):  # llama.cpp, vLLM
+            if flag in args:
+                try:
+                    return int(args[args.index(flag) + 1])
+                except (IndexError, ValueError):
+                    return None
+    return None
+
+
 @dataclass(frozen=True)
 class ManagedContainer:
     id: str

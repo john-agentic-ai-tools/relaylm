@@ -332,6 +332,7 @@ def _configure_agent_files(
     """Write the router into agent config files; return results and, on dry
     run, the files that would be written instead."""
     from relaylm.agents import claude_code, opencode
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
     from relaylm.router.litellm import master_key
 
     router = config.get("router", {})
@@ -347,7 +348,15 @@ def _configure_agent_files(
     key = master_key()
     results = []
     if want_opencode:
-        results.append(opencode.apply(url, key, set_default=set_default))
+        results.append(
+            opencode.apply(
+                url,
+                key,
+                set_default=set_default,
+                context=router.get("context", MIN_CONTEXT_TOKENS),
+                auto_context=router.get("auto_context", MIN_CONTEXT_TOKENS),
+            )
+        )
     if claude_code_flag:
         results.append(claude_code.apply(url, key))
     return results, []
