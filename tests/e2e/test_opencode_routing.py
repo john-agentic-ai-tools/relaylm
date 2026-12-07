@@ -109,6 +109,8 @@ def router_key() -> Iterator[str]:
                 logs = _docker("logs", cid)
                 print("\n--- router logs ---\n" + logs.stdout + logs.stderr)
         mgr.remove()
+        # Later tests share this config: don't leave a cloud provider behind.
+        ProviderManager().remove_provider("openai")
         _docker("rm", "-f", stub_id)
         _docker("network", "rm", NET)
         mp.undo()
