@@ -3,6 +3,7 @@ to the first configured cloud provider. Stand-in until the Rust router ships.
 """
 
 import hashlib
+import json
 import secrets
 import time
 import urllib.error
@@ -43,6 +44,40 @@ LOCAL_MODEL = "local"
 _LOCAL_AUTO = "local-auto"
 # Room kept for the reply. Agents are told the same output limit.
 OUTPUT_RESERVE_TOKENS = 4096
+
+
+# shortcut: window assumed for a cloud model LiteLLM doesn't know (custom name
+# or base URL); ask the provider's /models endpoint if users hit it.
+DEFAULT_CLOUD_WINDOW = 128_000
+
+
+def cloud_models(litellm_config: dict[str, Any]) -> list[str]:
+    """Names of the cloud providers in a config from build_litellm_config."""
+    ours = {LOCAL_MODEL, _LOCAL_AUTO, AUTO_MODEL}
+    return [
+        m["model_name"]
+        for m in litellm_config["model_list"]
+        if m["model_name"] not in ours
+    ]
+
+
+def cloud_window(base_url: str, key: str, names: list[str]) -> int:
+    """Smallest input window among the cloud models, from the router's
+    /model/info. Unknown models count as DEFAULT_CLOUD_WINDOW."""
+    known: dict[str, int] = {}
+    req = urllib.request.Request(
+        f"{base_url.removesuffix('/v1')}/model/info",
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            for m in json.load(resp).get("data", []):
+                window = (m.get("model_info") or {}).get("max_input_tokens")
+                if isinstance(window, int) and window > 0:
+                    known[m.get("model_name")] = window
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return min(known.get(n, DEFAULT_CLOUD_WINDOW) for n in names)
 
 
 def local_input_limit(context_tokens: int) -> int:

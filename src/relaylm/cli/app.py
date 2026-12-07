@@ -41,11 +41,21 @@ _PROGRESS_THROTTLE_SECONDS = 5.0
 _WAIT_LOG_MAX_CHARS = 90
 
 
-def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
-    """Start or refresh the LiteLLM router; return its URL, or None on failure."""
+def _start_router(
+    rt: str, router_port: int, local_model: str
+) -> tuple[str, dict[str, int]] | None:
+    """Start or refresh the LiteLLM router. Return its URL and the context
+    windows to save under ``router`` (``context``: local model, ``auto_context``:
+    what relaylm-auto can take), or None on failure."""
     from relaylm.config.loader import load_config
     from relaylm.container.vllm import running_context
-    from relaylm.router.litellm import LiteLLMManager, router_inputs
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+    from relaylm.router.litellm import (
+        LiteLLMManager,
+        cloud_models,
+        cloud_window,
+        router_inputs,
+    )
 
     mgr = LiteLLMManager(rt, port=router_port)
     try:
@@ -61,7 +71,14 @@ def _start_router(rt: str, router_port: int, local_model: str) -> str | None:
             err=True,
         )
         return None
-    return mgr.endpoint_url
+    local = context or MIN_CONTEXT_TOKENS
+    clouds = cloud_models(litellm_config)
+    auto = (
+        cloud_window(mgr.endpoint_url, env["LITELLM_MASTER_KEY"], clouds)
+        if clouds
+        else local
+    )
+    return mgr.endpoint_url, {"context": local, "auto_context": auto}
 
 
 providers_app = typer.Typer(help="Manage external AI providers")
@@ -500,10 +517,10 @@ def setup(
         LiteLLMManager(rt, port=router_port).remove()
     else:
         typer.echo("Starting prompt router (LiteLLM)...")
-        router_url = _start_router(rt, router_port, selected_specs[0].name)
-        if router_url is None:
+        started = _start_router(rt, router_port, selected_specs[0].name)
+        if started is None:
             raise typer.Exit(code=1)
-        endpoint = router_url
+        endpoint, windows = started
 
     create_backup()
     config = load_config()
@@ -517,6 +534,8 @@ def setup(
         "port": port if router == "none" else router_port,
         "vllm_port": port,
     }
+    if router != "none":
+        config["router"].update(windows)
     save_config(config)
 
     from relaylm.agents.detector import run_autoconfig
@@ -577,7 +596,7 @@ def add(
     ProviderManager().add_provider(name, resolved_key, base_url, model)
     typer.echo(f"Provider '{name}' configured.")
 
-    from relaylm.config.loader import load_config
+    from relaylm.config.loader import load_config, save_config
 
     config = load_config()
     router_cfg = config.get("router", {})
@@ -591,11 +610,19 @@ def add(
         # Keys are not in the reuse signature, so a rotated key needs a new
         # container.
         LiteLLMManager(rt, port=router_port).remove()
-        url = _start_router(rt, router_port, models[0]["name"])
-        if url is None:
+        started = _start_router(rt, router_port, models[0]["name"])
+        if started is None:
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
             raise typer.Exit(code=1)
+        url, windows = started
+        config = load_config()
+        config["router"].update(windows)
+        save_config(config)
         typer.echo(f"Router updated at {url}")
+        from relaylm.agents.detector import run_autoconfig
+
+        # relaylm-auto's window just changed; agents need the new limit.
+        typer.echo(run_autoconfig().summary)
 
 
 @providers_app.command()

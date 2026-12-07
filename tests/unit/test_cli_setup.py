@@ -77,6 +77,8 @@ def test_setup_uses_port_and_saves_it() -> None:
     assert saved["vllm_port"] == 9000
     assert saved["type"] == "litellm"
     assert saved["port"] == 4000
+    # No cloud provider: auto can only use the local window.
+    assert saved["context"] == saved["auto_context"] == 16384
 
 
 def test_setup_starts_router_by_default() -> None:

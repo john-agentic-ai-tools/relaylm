@@ -247,3 +247,36 @@ class TestLengthRouting:
         cfg = litellm.build_litellm_config("m", self.CLOUDS, ["anthropic"])
         assert "router_settings" not in cfg
         assert "model_info" not in self._by_name(cfg)["local"]
+
+
+class TestCloudWindow:
+    def _info(self, data: list[dict]) -> MagicMock:
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = __import__("json").dumps({"data": data}).encode()
+        return resp
+
+    def test_cloud_models_excludes_ours(self) -> None:
+        cfg = litellm.build_litellm_config(
+            "m", {"anthropic": {}, "openai": {}}, ["anthropic"], context_tokens=16384
+        )
+        assert litellm.cloud_models(cfg) == ["anthropic", "openai"]
+
+    def test_smallest_known_window(self) -> None:
+        data = [
+            {"model_name": "anthropic", "model_info": {"max_input_tokens": 1_000_000}},
+            {"model_name": "openai", "model_info": {"max_input_tokens": 922_000}},
+            {"model_name": "local", "model_info": {"max_input_tokens": 11_059}},
+        ]
+        with patch("urllib.request.urlopen", return_value=self._info(data)):
+            got = litellm.cloud_window("http://x:4000/v1", "k", ["anthropic", "openai"])
+        assert got == 922_000
+
+    def test_unknown_or_unreachable_uses_default(self) -> None:
+        data = [{"model_name": "openai", "model_info": {"max_input_tokens": None}}]
+        with patch("urllib.request.urlopen", return_value=self._info(data)):
+            got = litellm.cloud_window("http://x:4000/v1", "k", ["openai"])
+        assert got == litellm.DEFAULT_CLOUD_WINDOW
+        with patch("urllib.request.urlopen", side_effect=OSError):
+            got = litellm.cloud_window("http://x:4000/v1", "k", ["openai"])
+        assert got == litellm.DEFAULT_CLOUD_WINDOW
