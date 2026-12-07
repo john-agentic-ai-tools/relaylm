@@ -181,18 +181,29 @@ def master_key() -> str:
     return key
 
 
+def _usable_providers(config: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
+    """Enabled cloud providers that have a key in the keychain."""
+    out: dict[str, tuple[dict[str, Any], str]] = {}
+    for name, cfg in config.get("providers", {}).items():
+        if not cfg.get("enabled", False) or name not in DEFAULT_MODELS:
+            continue
+        key = get_key(cfg.get("keychain_service", f"relaylm-{name}"))
+        if key is not None:
+            out[name] = (cfg, key)
+    return out
+
+
+def has_cloud_provider(config: dict[str, Any]) -> bool:
+    return bool(_usable_providers(config))
+
+
 def router_inputs(
     local_model: str, config: dict[str, Any], context_tokens: int | None = None
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """(litellm config, container env with API keys) from relaylm's config."""
     usable: dict[str, dict[str, Any]] = {}
     env: dict[str, str] = {"LITELLM_MASTER_KEY": master_key()}
-    for name, cfg in config.get("providers", {}).items():
-        if not cfg.get("enabled", False) or name not in DEFAULT_MODELS:
-            continue
-        key = get_key(cfg.get("keychain_service", f"relaylm-{name}"))
-        if key is None:
-            continue
+    for name, (cfg, key) in _usable_providers(config).items():
         usable[name] = cfg
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])

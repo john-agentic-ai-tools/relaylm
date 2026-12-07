@@ -133,6 +133,9 @@ def setup(
     from relaylm.models.registry import REGISTRY, ModelSpec
     from relaylm.models.registry import find as find_spec
     from relaylm.models.selector import (
+        AGENT_MIN_PARAMS_B,
+        LOCAL_ONLY_CONTEXT_TOKENS,
+        MIN_CONTEXT_TOKENS,
         VLLM_MIN_VRAM_GB,
         pick_backend,
         resolve_specs,
@@ -141,7 +144,7 @@ def setup(
         validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
-    from relaylm.router.litellm import ROUTERS
+    from relaylm.router.litellm import ROUTERS, has_cloud_provider
 
     if router not in ROUTERS:
         typer.echo(
@@ -199,6 +202,18 @@ def setup(
     typer.echo(f"Backend: {label} ({why})")
     if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
         typer.echo("Note: llama.cpp ignores --gpu-memory-util and --max-num-seqs.")
+    # Without a cloud provider every prompt runs locally, and agents need room
+    # to edit code: prefer a 32k context over a bigger model.
+    contexts = [MIN_CONTEXT_TOKENS]
+    if max_model_len is None and (
+        router == "none" or not has_cloud_provider(load_config())
+    ):
+        contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
+        typer.echo(
+            "No cloud provider: sizing the local model for a "
+            f"{LOCAL_ONLY_CONTEXT_TOKENS // 1024}k context, so agents have room "
+            "to edit code."
+        )
 
     def _probe(spec: ModelSpec) -> tuple[str, str]:
         """(repo, access) for the file the backend will download."""
@@ -224,6 +239,7 @@ def setup(
             "Set HF_TOKEN in your environment to authenticate."
         )
 
+    select_hw = hardware
     if models:
         model_list = [m.strip() for m in models.split(",")]
         invalid = validate_models(model_list)
@@ -284,7 +300,6 @@ def setup(
             typer.echo(f"{label} is already running; keeping the configured model.")
             selected_specs = [current]
         else:
-            select_hw = hardware
             if held is not None:
                 # What our own container holds is ours to reuse.
                 select_hw = copy.copy(hardware)
@@ -309,8 +324,20 @@ def setup(
                     return False
                 return True
 
-            chosen = select_model(select_hw, backend=backend, is_available=_available)
-            for name in skipped:
+            chosen = None
+            for ctx in contexts:
+                # The bigger context only for a model agents can use.
+                floor = AGENT_MIN_PARAMS_B if ctx > MIN_CONTEXT_TOKENS else 0.0
+
+                def _usable(spec: ModelSpec, floor: float = floor) -> bool:
+                    return spec.params_b >= floor and _available(spec)
+
+                chosen = select_model(
+                    select_hw, backend=backend, min_context=ctx, is_available=_usable
+                )
+                if chosen is not None:
+                    break
+            for name in dict.fromkeys(skipped):
                 typer.echo(
                     f"Skipping {name}: gated model, your account has no access. "
                     f"Accept the license at https://huggingface.co/{name} "
@@ -348,7 +375,7 @@ def setup(
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
-    if primary.params_b < 3:
+    if primary.params_b < AGENT_MIN_PARAMS_B:
         typer.echo(
             f"Warning: {primary.name} has under 3B parameters, so coding agents "
             "will often fail to call tools. For agent work, add a cloud provider "
@@ -366,9 +393,20 @@ def setup(
         )
 
     use_gpu = hardware.has_nvidia_gpu
+    context = max_model_len
+    # vLLM fills its memory budget with context by itself; llama.cpp needs -c.
+    if llamacpp and len(contexts) > 1:
+        fits = select_model(
+            select_hw,
+            backend=backend,
+            min_context=contexts[0],
+            is_available=lambda s: s.name == primary.name,
+        )
+        if fits is not None:
+            context = contexts[0]
     overrides = VLLMOverrides(
         gpu_memory_utilization=gpu_memory_util,
-        max_model_len=max_model_len,
+        max_model_len=context,
         max_num_seqs=max_num_seqs,
     )
     total_vram_gb = hardware.primary_gpu_vram_gb

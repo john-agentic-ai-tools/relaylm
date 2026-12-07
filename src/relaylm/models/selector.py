@@ -21,6 +21,11 @@ from relaylm.models.registry import (
 SAFETY_MARGIN = 0.90
 # Coding agents need this much: OpenCode's prompt and tools alone exceed 8k.
 MIN_CONTEXT_TOKENS = 16384
+# With no cloud provider to take long prompts, agents need more room to edit.
+LOCAL_ONLY_CONTEXT_TOKENS = 32768
+# Below this, coding agents often fail to call tools; a bigger context is no
+# use with a model that small.
+AGENT_MIN_PARAMS_B = 3.0
 # Below this much VRAM on GPU 0, a 4-bit GGUF on llama.cpp gets a bigger model
 # than vLLM's fp16 weights would.
 VLLM_MIN_VRAM_GB = 24.0
