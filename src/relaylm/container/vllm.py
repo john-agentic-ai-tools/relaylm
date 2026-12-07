@@ -33,6 +33,10 @@ _STATUS_CHECK_EVERY = 3  # ticks
 VLLM_IMAGE = "vllm/vllm-openai:latest"
 LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
 LLAMACPP_CUDA_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+# Newer llama.cpp builds ignore --reasoning-budget 0 for Qwen3 (it reasons in
+# plain text instead); this turns thinking off in the chat template. An env
+# var, not --reasoning off, because older cached images reject that flag.
+_LLAMACPP_ENV = {"LLAMA_ARG_REASONING": "off"}
 LOCAL_PORT = 8000
 CONTAINER_PORT = 8000
 
@@ -253,7 +257,9 @@ class VLLMManager:
 
     def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
         if self.backend == "llamacpp":
-            return build_llamacpp_args(specs, gpu=gpu).args
+            # The env is in the signature so older containers get replaced.
+            env = [f"{k}={v}" for k, v in _LLAMACPP_ENV.items()]
+            return [*build_llamacpp_args(specs, gpu=gpu).args, *env]
         return _tool_args(specs[0].name)
 
     def _signature(
@@ -322,6 +328,7 @@ class VLLMManager:
         if self.backend == "llamacpp":
             # Same host cache folder as vLLM, so no new mount to create.
             env["LLAMA_CACHE"] = "/root/.cache/huggingface/llama.cpp"
+            env.update(_LLAMACPP_ENV)
             if gpu:
                 # llama.cpp spreads layers over every visible GPU; we sized GPU 0.
                 env["CUDA_VISIBLE_DEVICES"] = "0"

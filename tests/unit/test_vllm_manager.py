@@ -713,6 +713,7 @@ class TestLlamaCpp:
         kw = rc.call_args.kwargs
         assert kw["image"] == image and kw["gpu"] is gpu
         assert kw["env"]["LLAMA_CACHE"].startswith("/root/.cache/huggingface")
+        assert kw["env"]["LLAMA_ARG_REASONING"] == "off"
         assert ("CUDA_VISIBLE_DEVICES" in kw["env"]) is gpu
         assert "--hf-repo" in kw["extra_args"]
 
@@ -765,3 +766,10 @@ class TestHeldMemory:
         assert self._held([("id1", "running", "sig")], []) is None
         bad = ["--gpu-memory-utilization", "lots"]
         assert self._held([("id1", "running", "sig")], bad) is None
+
+
+def test_llamacpp_signature_covers_reasoning_env() -> None:
+    # Containers started before LLAMA_ARG_REASONING=off must be replaced.
+    mgr = vllm.VLLMManager(runtime="docker", backend="llamacpp", gpu=True)
+    assert QWEN4B is not None
+    assert "LLAMA_ARG_REASONING=off" in mgr._backend_args([QWEN4B], True)
