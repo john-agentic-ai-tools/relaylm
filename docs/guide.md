@@ -258,7 +258,12 @@ RelayLM picks the model server from **total** VRAM on GPU 0:
 With llama.cpp, RelayLM uses the official Qwen3 GGUF builds from Hugging
 Face (`Q8_0` for 0.6B/1.7B, `Q4_K_M` for 4B/8B/14B). It picks the largest
 one whose file plus a 16,384-token KV cache fits in 90% of free VRAM — or,
-without a GPU, 90% of *available* RAM. The KV cache is stored in 8 bits,
+without a GPU, 90% of *available* RAM. **Without a cloud provider** (or
+with `--router none`), every prompt runs locally and agents need room to
+edit code, so setup first looks for the largest model of 3B or more that
+fits with a **32,768-token** context, and only then sizes for 16k. An 8 GB
+card then gets Qwen3-4B at 32k instead of Qwen3-8B at 16k. Adding a cloud
+provider and re-running setup switches back to the bigger model. The KV cache is stored in 8 bits,
 which halves its size so a bigger model fits; long prompts run about 15%
 slower than with a 16-bit cache. `--models` accepts
 only those Qwen3 models on llama.cpp. `--gpu-memory-util` and
@@ -503,11 +508,23 @@ Prompts that contain a "complex" keyword (such as `refactor`, `migrate`,
 change the list in `config.yml`; see
 [Routing Keywords](config.md#routing-keywords).
 
+**Long prompts go to the cloud too.** Whatever the tier, a prompt too long
+for the local model's context window goes to the cloud providers, in
+`fallback.order`. "Too long" means more than the context minus 4,096
+tokens kept for the reply, minus 10% because the router counts tokens
+differently from the model: about 11k tokens at a 16k context. A coding
+agent's session therefore starts locally and moves to the cloud as it
+grows.
+
 The router serves these model names:
 
 - `relaylm-auto`: automatic routing (use this in your agent)
-- `local`: always the local model
+- `local`: always the local model. A prompt too long for it gets a
+  context-length error; it never goes to the cloud.
 - `anthropic` / `openai`: always that provider
+
+To see where a request went, read the response header
+`x-litellm-model-api-base` (`http://relaylm-vllm:8000/v1` is the local model).
 
 It speaks both the OpenAI API (`/v1/chat/completions`) and the Anthropic API
 (`/v1/messages`). To run without a router, use `relaylm setup --router none`;
@@ -534,7 +551,7 @@ This scans for Claude Code (`~/.claude/settings.json` or `claude` on PATH) and O
 
 With the LiteLLM router configured, autoconfig also writes the agents' own config files. It backs up each file to `~/.config/relaylm/backups/` before changing it and keeps every other setting:
 
-- **OpenCode** (automatic): adds a `relaylm` provider with model `relaylm-auto` to `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `%USERPROFILE%\.config\opencode\` on Windows). Your default model is unchanged. Add `--set-default` to make it `relaylm/relaylm-auto`. If the file contains comments, RelayLM leaves it alone and prints the block to paste, because rewriting would delete the comments.
+- **OpenCode** (automatic): adds a `relaylm` provider with models `relaylm-auto` and `local` to `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `%USERPROFILE%\.config\opencode\` on Windows). Each model gets its real context window as its limit, so OpenCode compacts the conversation before it overflows: `local` gets the local model's; `relaylm-auto` gets the smallest window among your cloud models (it sends long prompts there), or the local one without a cloud provider. Session titles use `local` (`small_model`). Unless you have picked other models, the default becomes `relaylm/relaylm-auto` with a cloud provider and `relaylm/local` without; `--set-default` forces `relaylm/relaylm-auto`. If the file contains comments, RelayLM leaves it alone and prints the block to paste, because rewriting would delete the comments.
 - **Claude Code** (opt-in): `relaylm autoconfig --claude-code` sets the router's `env` keys in `~/.claude/settings.json`. After that, every Claude Code session goes through the router, so Claude Code stops working while the router is down. `relaylm setup --router none` removes these keys again.
 
 If no supported agents are detected, the command lists Claude Code and OpenCode as the currently supported tools and exits without changing anything.

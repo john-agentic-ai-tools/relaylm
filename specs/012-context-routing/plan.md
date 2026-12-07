@@ -94,3 +94,46 @@ by estimated output length; resizing on the fly when a cloud key is added
 ## Order
 
 1 + 2 → 3 → 5 → 4 → 6 → 7. Items 1–3 are the cloud path; 4 is independent.
+
+## Status (2026-12-07)
+
+| # | Item | Commit |
+|---|---|---|
+| 1, 2 | Length-aware auto routing, strictly-local `local`, input limit | d387d1a, e2e 078b3fc |
+| 3, 5 | OpenCode limits from the real windows, `small_model`, default model | 7a9d557 |
+| 4 | Context-first sizing on local-only machines | 2204dcd |
+| 6 | Subagents on local | Not built: manual experiment, below |
+| 7 | Docs | this commit |
+
+Changed from the plan:
+
+- **Item 4 has a 3B floor.** "Largest model that fits at 32k" picked
+  Qwen3-0.6B at 32k over Qwen3-4B at 16k on a card with 4.5 GB free. The
+  32k pass now only considers models of 3B or more (`AGENT_MIN_PARAMS_B`,
+  the same line as the under-3B warning); below that, the 16k pass runs.
+- `providers add` now also refreshes the saved windows and the agent
+  configs, since adding a key changes what `relaylm-auto` can take.
+- LiteLLM reports `claude-sonnet-5-5` at 1M input tokens and
+  `gpt-5.6-sol` at 922k, so OpenCode lets a session grow that large on
+  auto before it compacts. That is what the user asked for; it can get
+  expensive on long sessions.
+
+### Item 6: how to try it
+
+OpenCode, in `~/.config/opencode/opencode.json(c)` (kept by setup, which
+only rewrites the `relaylm` provider block):
+
+```json
+"agent": { "explore": { "model": "relaylm/local" } }
+```
+
+Claude Code, in `~/.claude/settings.json` `env` (setup sets it back to
+`relaylm-auto` on the next run):
+
+```json
+"ANTHROPIC_DEFAULT_HAIKU_MODEL": "local"
+```
+
+Pass: an explore-heavy task ("find where the router port is configured
+and list every file that reads it") finishes without a context-length
+error. If it passes, add the key to `opencode.apply` / `claude_code.env_block`.
