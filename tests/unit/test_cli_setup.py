@@ -370,3 +370,15 @@ def test_rerun_on_vllm_switches_to_awq() -> None:
     assert result.exit_code == 0, result.output
     specs = manager.reconcile.call_args.kwargs["specs"]
     assert [s.name for s in specs] == ["Qwen/Qwen3-14B-AWQ"]
+
+
+def test_small_model_prints_agent_warning() -> None:
+    result, _ = _run(["--models", "Qwen/Qwen3-0.6B"], _manager())
+    assert result.exit_code == 0, result.output
+    assert "under 3B parameters" in result.output
+
+
+def test_no_warning_for_4b() -> None:
+    result, _ = _run(["--models", "Qwen/Qwen3-4B"], _manager())
+    assert result.exit_code == 0, result.output
+    assert "under 3B" not in result.output

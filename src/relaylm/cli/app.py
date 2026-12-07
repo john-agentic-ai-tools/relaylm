@@ -329,6 +329,12 @@ def setup(
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
+    if primary.params_b < 3:
+        typer.echo(
+            f"Warning: {primary.name} has under 3B parameters, so coding agents "
+            "will often fail to call tools. For agent work, add a cloud provider "
+            "(`relaylm providers add ...`) and use its model, e.g. `anthropic`."
+        )
     if llamacpp:
         typer.echo(
             f"  weights: {primary.gguf_weights_gb:.1f} GB ({primary.params_b}B params, "
