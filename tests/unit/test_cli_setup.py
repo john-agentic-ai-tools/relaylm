@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from click.testing import Result
@@ -215,7 +216,7 @@ def test_providers_add_recreates_router_so_new_key_applies() -> None:
         )
     assert result.exit_code == 0, result.output
     assert cls.call_args.args == ("podman",)
-    assert cls.call_args.kwargs == {"port": 4100}
+    assert cls.call_args.kwargs == {"port": 4100, "host": "127.0.0.1", "workers": None}
     router.remove.assert_called_once()
     litellm_config, env = router.reconcile.call_args.args
     assert env["ANTHROPIC_API_KEY"] == "sk-new"
@@ -442,3 +443,90 @@ def test_cpu_laptop_local_only_gets_4b_at_32k() -> None:
     assert result.exit_code == 0, result.output
     assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B"
     assert _context(manager) == 32768
+
+
+TEAM_HW = HardwareProfile(
+    ram_gb=512.0,
+    cpu_cores=32,
+    has_nvidia_gpu=True,
+    gpu_vram_gb=[80.0, 80.0],
+    gpu_vram_free_gb=[79.0, 79.0],
+    gpu_compute_cap=9.0,
+)
+
+
+def test_native_needs_team() -> None:
+    result, _ = _run(["--native"], _manager())
+    assert result.exit_code == 2
+    assert "--team" in result.output
+
+
+def test_team_needs_router() -> None:
+    result, _ = _run(["--team", "--router", "none"], _manager())
+    assert result.exit_code == 2
+
+
+def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
+    manager = _manager()
+    windows = {"context": 32768, "auto_context": 32768}
+    with patch(
+        "relaylm.cli.app._start_router",
+        return_value=("http://127.0.0.1:4000/v1", windows),
+    ) as start:
+        result, _ = _run(["--team"], manager, hw=TEAM_HW)
+    assert result.exit_code == 0, result.output
+    overrides = manager.reconcile.call_args.kwargs["overrides"]
+    assert overrides.team is True
+    assert overrides.tensor_parallel_size == 2
+    assert start.call_args.kwargs == {"host": "0.0.0.0", "workers": 8, "team": True}
+    # Autoconfig is for developer machines, not the shared server.
+    assert "agents" not in result.output
+    saved = load_config()
+    assert saved["mode"] == "team"
+    assert saved["install"] == "container"
+    assert saved["router"]["host"] == "0.0.0.0"
+
+
+def _run_native(
+    hw: HardwareProfile, active: bool, etc: Path
+) -> tuple[Result, MagicMock]:
+    install = MagicMock()
+    with (
+        patch("relaylm.native.preflight"),
+        patch("relaylm.native.vllm_active", return_value=active),
+        patch("relaylm.native.install", install),
+        patch("relaylm.native.ETC", etc),
+    ):
+        result, _ = _run(["--team", "--native"], _manager(), hw=hw)
+    return result, install
+
+
+def test_native_installs_services_with_saved_token(tmp_path: Path) -> None:
+    # sudo drops HF_TOKEN; the token from the last install must survive.
+    (tmp_path / "env").write_text("HF_TOKEN=hf_saved\nLITELLM_MASTER_KEY=sk-x\n")
+    result, install = _run_native(TEAM_HW, active=False, etc=tmp_path)
+    assert result.exit_code == 0, result.output
+    args, litellm_config, env = install.call_args.args
+    assert env["HF_TOKEN"] == "hf_saved"
+    assert litellm_config["model_list"][0]["litellm_params"]["api_base"] == (
+        "http://127.0.0.1:8000/v1"
+    )
+    assert install.call_args.kwargs["bind"] == "0.0.0.0"
+    assert load_config()["install"] == "native"
+
+
+def test_native_rerun_counts_running_vllm_share_as_free(tmp_path: Path) -> None:
+    # vLLM holds 90% of each GPU and config.yml (other HOME) has no model:
+    # setup must not shrink the server to whatever fits in the leftover 8 GB.
+    busy = HardwareProfile(
+        ram_gb=512.0,
+        cpu_cores=32,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[80.0, 80.0],
+        gpu_vram_free_gb=[7.0, 7.0],
+        gpu_compute_cap=9.0,
+    )
+    result, install = _run_native(busy, active=True, etc=tmp_path)
+    assert result.exit_code == 0, result.output
+    vllm_args = install.call_args.args[0]
+    assert vllm_args[vllm_args.index("--model") + 1] == "Qwen/Qwen3-32B"

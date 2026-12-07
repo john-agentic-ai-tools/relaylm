@@ -70,9 +70,10 @@ class ModelSpec:
         # int4 weights. Grouped-query attention makes kv_dim < hidden_size.
         return 2 * (self.kv_dim or self.hidden_size) * self.num_layers * 2
 
-    def min_runtime_gb(self, context_tokens: int = 2048) -> float:
+    def min_runtime_gb(self, context_tokens: int = 2048, tp: int = 1) -> float:
+        """VRAM summed over `tp` GPUs; each tensor-parallel rank has a CUDA context."""
         kv_gb = (self.kv_bytes_per_token * context_tokens) / 1024**3  # GiB, as VRAM
-        return self.weights_gb + self.overhead_gb + kv_gb
+        return self.weights_gb + self.overhead_gb + _CUDA_CONTEXT_GB * (tp - 1) + kv_gb
 
     @property
     def gguf_repo_file(self) -> tuple[str, str]:
@@ -187,6 +188,27 @@ REGISTRY: tuple[ModelSpec, ...] = (
         kv_dim=1024,
         quant="awq",
         disk_gb=9.98,
+    ),
+    # 64 attention heads, 8 KV heads: tensor parallel 1/2/4/8 all divide.
+    # No GGUF build: these are for vLLM on big or multi-GPU servers.
+    ModelSpec(
+        name="Qwen/Qwen3-32B",
+        params_b=32.8,
+        hidden_size=5120,
+        num_layers=64,
+        min_ram_gb=66.0,
+        kv_dim=1024,
+    ),
+    ModelSpec(
+        name="Qwen/Qwen3-32B-AWQ",
+        params_b=32.8,
+        hidden_size=5120,
+        num_layers=64,
+        dtype="int4",
+        min_ram_gb=25.2,  # disk x 1.2 + 2: vLLM loads weights through RAM
+        kv_dim=1024,
+        quant="awq",
+        disk_gb=19.33,
     ),
     ModelSpec(
         name="mistralai/Mistral-7B-Instruct-v0.3",

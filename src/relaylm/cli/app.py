@@ -4,8 +4,12 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import typer
+
+if TYPE_CHECKING:
+    from relaylm.container.vllm import ResolvedVLLMArgs
 
 
 def _version_callback(value: bool) -> None:
@@ -42,25 +46,26 @@ _WAIT_LOG_MAX_CHARS = 90
 
 
 def _start_router(
-    rt: str, router_port: int, local_model: str
+    rt: str,
+    router_port: int,
+    local_model: str,
+    host: str = "127.0.0.1",
+    workers: int | None = None,
+    team: bool = False,
 ) -> tuple[str, dict[str, int]] | None:
     """Start or refresh the LiteLLM router. Return its URL and the context
     windows to save under ``router`` (``context``: local model, ``auto_context``:
     what relaylm-auto can take), or None on failure."""
     from relaylm.config.loader import load_config
     from relaylm.container.vllm import running_context
-    from relaylm.models.selector import MIN_CONTEXT_TOKENS
-    from relaylm.router.litellm import (
-        LiteLLMManager,
-        cloud_models,
-        cloud_window,
-        router_inputs,
-    )
+    from relaylm.router.litellm import LiteLLMManager, router_inputs
 
-    mgr = LiteLLMManager(rt, port=router_port)
+    mgr = LiteLLMManager(rt, port=router_port, host=host, workers=workers)
+    # The saved mode is from the last run; this run's flag decides.
+    config = {**load_config(), "mode": "team" if team else None}
     try:
         context = running_context(rt)
-        litellm_config, env = router_inputs(local_model, load_config(), context)
+        litellm_config, env = router_inputs(local_model, config, context)
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -71,14 +76,32 @@ def _start_router(
             err=True,
         )
         return None
+    return mgr.endpoint_url, _windows(mgr.endpoint_url, litellm_config, env, context)
+
+
+def _windows(
+    url: str, litellm_config: dict[str, Any], env: dict[str, str], context: int | None
+) -> dict[str, int]:
+    """Context windows to save under ``router`` for a running router."""
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+    from relaylm.router.litellm import cloud_models, cloud_window
+
     local = context or MIN_CONTEXT_TOKENS
     clouds = cloud_models(litellm_config)
-    auto = (
-        cloud_window(mgr.endpoint_url, env["LITELLM_MASTER_KEY"], clouds)
-        if clouds
-        else local
+    auto = cloud_window(url, env["LITELLM_MASTER_KEY"], clouds) if clouds else local
+    return {"context": local, "auto_context": auto}
+
+
+def _tuned(resolved: "ResolvedVLLMArgs") -> str:
+    flags = (
+        f"--max-model-len {resolved.max_model_len} "
+        f"--max-num-seqs {resolved.max_num_seqs} "
+        f"--gpu-memory-utilization {resolved.util:.2f}"
     )
-    return mgr.endpoint_url, {"context": local, "auto_context": auto}
+    if "--tensor-parallel-size" in resolved.args:
+        i = resolved.args.index("--tensor-parallel-size")
+        flags += f" --tensor-parallel-size {resolved.args[i + 1]}"
+    return flags
 
 
 providers_app = typer.Typer(help="Manage external AI providers")
@@ -123,6 +146,23 @@ def setup(
         "--gpu-memory-util",
         help="Advanced: override the auto-computed vLLM gpu-memory-utilization.",
     ),
+    team: bool = typer.Option(
+        False,
+        "--team",
+        help="Shared server: LiteLLM listens on the network, vLLM is sized "
+        "for many users and all GPUs.",
+    ),
+    native: bool = typer.Option(
+        False,
+        "--native",
+        help="With --team on Linux: install as systemd services instead of "
+        "containers (run with sudo).",
+    ),
+    bind: str = typer.Option(
+        "0.0.0.0",
+        "--bind",
+        help="With --team: address LiteLLM listens on. vLLM stays on localhost.",
+    ),
 ) -> None:
     """Bootstrap the local AI routing environment."""
     from relaylm.config.backup import create_backup
@@ -136,15 +176,23 @@ def setup(
         AGENT_MIN_PARAMS_B,
         LOCAL_ONLY_CONTEXT_TOKENS,
         MIN_CONTEXT_TOKENS,
+        TEAM_MIN_CONTEXT_TOKENS,
         VLLM_MIN_VRAM_GB,
+        Backend,
         pick_backend,
         resolve_specs,
         select_model,
         spec_to_config_entry,
+        tensor_parallel_size,
         validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
-    from relaylm.router.litellm import ROUTERS, has_cloud_provider
+    from relaylm.router.litellm import (
+        ROUTERS,
+        has_cloud_provider,
+        local_host,
+        num_workers,
+    )
 
     if router not in ROUTERS:
         typer.echo(
@@ -152,6 +200,23 @@ def setup(
             err=True,
         )
         raise typer.Exit(code=2)
+    if native and not team:
+        typer.echo("Error: --native is only supported with --team.", err=True)
+        raise typer.Exit(code=2)
+    if team and router == "none":
+        typer.echo(
+            "Error: --team needs the LiteLLM router: it is what checks the API key.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if native:
+        from relaylm import native as native_mod
+
+        try:
+            native_mod.preflight()
+        except RuntimeError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
 
     on_wsl2 = is_wsl2()
     if on_wsl2:
@@ -166,8 +231,16 @@ def setup(
             "`nvidia-smi` works inside this distro."
         )
 
-    rt = runtime or detect_runtime()
-    if rt is None:
+    if team and not hardware.has_nvidia_gpu:
+        typer.echo(
+            "Error: --team serves with vLLM, which needs an NVIDIA GPU.", err=True
+        )
+        raise typer.Exit(code=1)
+    tp = tensor_parallel_size(hardware) if team else 1
+    workers = num_workers(hardware.cpu_cores) if team else None
+
+    rt = None if native else runtime or detect_runtime()
+    if rt is None and not native:
         wsl_hint = (
             " On WSL2: enable Docker Desktop's WSL integration for this distro, "
             "or run `sudo apt install podman` inside the distro."
@@ -180,13 +253,22 @@ def setup(
             err=True,
         )
         raise typer.Exit(code=1)
-    typer.echo(f"Using container runtime: {rt}")
+    if rt is not None:
+        typer.echo(f"Using container runtime: {rt}")
 
-    from relaylm.container.vllm import VLLM_IMAGE, VLLMManager, VLLMOverrides
+    from relaylm.container.vllm import (
+        TEAM_GPU_UTIL,
+        VLLM_IMAGE,
+        VLLMManager,
+        VLLMOverrides,
+    )
 
-    backend = pick_backend(hardware)
+    # Team mode is vLLM only: it batches many users, llama.cpp serves one.
+    backend: Backend = "vllm" if team else pick_backend(hardware)
     llamacpp = backend == "llamacpp"
-    if not hardware.has_nvidia_gpu:
+    if team:
+        why = f"team mode, tensor parallel across {tp} GPU(s)"
+    elif not hardware.has_nvidia_gpu:
         why = "no NVIDIA GPU"
     elif llamacpp:
         why = (
@@ -195,17 +277,24 @@ def setup(
         )
     else:
         why = f"GPU 0 has {hardware.primary_gpu_vram_gb:.1f} GB VRAM"
-    manager = VLLMManager(
-        runtime=rt, port=port, backend=backend, gpu=hardware.has_nvidia_gpu
+    manager = (
+        None
+        if native
+        else VLLMManager(
+            runtime=rt, port=port, backend=backend, gpu=hardware.has_nvidia_gpu
+        )
     )
-    label = manager.label
+    label = manager.label if manager else "vLLM"
     typer.echo(f"Backend: {label} ({why})")
     if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
         typer.echo("Note: llama.cpp ignores --gpu-memory-util and --max-num-seqs.")
     # Without a cloud provider every prompt runs locally, and agents need room
     # to edit code: prefer a 32k context over a bigger model.
     contexts = [MIN_CONTEXT_TOKENS]
-    if max_model_len is None and (
+    if team:
+        # Shared users get the full context the vLLM cap allows.
+        contexts = [TEAM_MIN_CONTEXT_TOKENS]
+    elif max_model_len is None and (
         router == "none" or not has_cloud_provider(load_config())
     ):
         contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
@@ -283,17 +372,26 @@ def setup(
             raise typer.Exit(code=2)
     else:
         saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
-        running = any(c.status == "running" for c in manager.find_existing())
+        if manager is None:
+            running = native_mod.vllm_active()
+        else:
+            running = any(c.status == "running" for c in manager.find_existing())
         saved_specs = resolve_specs(saved[:1])
         # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
         # can't move to llama.cpp: pick afresh, reconcile replaces the container.
         saved_ok = bool(saved) and not (llamacpp and saved_specs[0].gguf is None)
         current = saved_specs[0] if running and saved_ok else None
-        held = (
-            manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
-            if saved and running
-            else None
-        )
+        if manager is None:
+            # Team mode always gives vLLM this share of each GPU, so it is
+            # ours to reuse, even when this run can't find the saved model.
+            util = gpu_memory_util or TEAM_GPU_UTIL
+            held = util * hardware.primary_gpu_vram_gb if running else None
+        else:
+            held = (
+                manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
+                if saved and running
+                else None
+            )
         if current is not None and held is None:
             # Our container holds memory we can't measure, so a fresh selection
             # would see too little room. Keep the model it is serving.
@@ -304,12 +402,12 @@ def setup(
                 # What our own container holds is ours to reuse.
                 select_hw = copy.copy(hardware)
                 if hardware.has_nvidia_gpu:
+                    # On every GPU the server is split across.
                     select_hw.gpu_vram_free_gb = [
-                        min(
-                            hardware.primary_gpu_vram_gb,
-                            hardware.primary_gpu_vram_free_gb + held,
-                        ),
-                        *hardware.gpu_vram_free_gb[1:],
+                        min(total, free + held) if i < tp else free
+                        for i, (total, free) in enumerate(
+                            zip(hardware.gpu_vram_gb, hardware.gpu_vram_free_gb)
+                        )
                     ]
                 else:
                     select_hw.ram_available_gb = min(
@@ -333,7 +431,11 @@ def setup(
                     return spec.params_b >= floor and _available(spec)
 
                 chosen = select_model(
-                    select_hw, backend=backend, min_context=ctx, is_available=_usable
+                    select_hw,
+                    backend=backend,
+                    min_context=ctx,
+                    is_available=_usable,
+                    tp=tp,
                 )
                 if chosen is not None:
                     break
@@ -408,157 +510,206 @@ def setup(
         gpu_memory_utilization=gpu_memory_util,
         max_model_len=context,
         max_num_seqs=max_num_seqs,
+        # None, not False/1, so single-user container signatures stay the same.
+        team=team or None,
+        tensor_parallel_size=tp if tp > 1 else None,
     )
     total_vram_gb = hardware.primary_gpu_vram_gb
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
-    def _measure_free_vram() -> float:
-        # Called after old containers are removed, so their VRAM counts as free.
-        nonlocal free_vram_gb
-        free_vram_gb = detect().primary_gpu_vram_free_gb
-        return free_vram_gb
+    if native:
+        from relaylm.container.vllm import build_vllm_args
+        from relaylm.router.litellm import router_inputs
 
-    typer.echo(f"Checking for existing {label} container...")
-
-    def _confirm(prompt: str) -> bool:
-        return typer.confirm(prompt, default=False)
-
-    tty = sys.stdout.isatty()
-    last_emit = float("-inf")
-    pull_announced = False
-
-    def _emit(msg: str, elapsed: float) -> None:
-        nonlocal last_emit
-        if tty:
-            typer.echo(f"\r\033[K{msg}", nl=False)
-        elif elapsed - last_emit >= _PROGRESS_THROTTLE_SECONDS:
-            typer.echo(msg)
-            last_emit = elapsed
-
-    def _pull_progress(done: int, total: int, elapsed: float) -> None:
-        nonlocal pull_announced
-        if not pull_announced:
-            pull_announced = True
-            typer.echo(
-                f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
-                "First pull can take 10-30 minutes depending on your connection."
-                if not llamacpp
-                else f"Pulling llama.cpp image ({manager.image})."
-            )
-        mins, secs = divmod(int(elapsed), 60)
-        _emit(
-            f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
-            elapsed,
-        )
-
-    def _wait_progress(elapsed: float, last_log: str | None) -> None:
-        mins, secs = divmod(int(elapsed), 60)
-        snippet = (last_log or "starting up...").strip()
-        if len(snippet) > _WAIT_LOG_MAX_CHARS:
-            snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
-        _emit(f"  Waiting for {label} ({mins}m{secs:02d}s) | {snippet}", elapsed)
-
-    try:
-        container_id, reused, resolved = manager.reconcile(
-            specs=selected_specs,
-            gpu=use_gpu,
+        native_args = build_vllm_args(
+            selected_specs,
             total_vram_gb=total_vram_gb,
-            free_vram_gb=_measure_free_vram,
+            free_vram_gb=free_vram_gb,
             overrides=overrides,
-            hf_token=hf_token,
-            assume_yes=yes,
-            confirm=_confirm,
-            on_pull_progress=_pull_progress,
         )
-    except RuntimeError as exc:
+        typer.echo(f"Auto-tuned: {_tuned(native_args)}")
+        litellm_config, env = router_inputs(
+            primary.name,
+            {**load_config(), "mode": "team"},
+            native_args.max_model_len,
+            api_base=f"http://127.0.0.1:{port}/v1",
+        )
+        # sudo drops HF_TOKEN from the environment: keep the one from last time.
+        token = hf_token or native_mod.saved_env("HF_TOKEN")
+        if token:
+            env["HF_TOKEN"] = token
+        typer.echo(
+            "Installing vLLM and LiteLLM as systemd services; the first run "
+            "downloads packages and the model, which can take 15-30 minutes..."
+        )
+        try:
+            native_mod.install(
+                native_args.args,
+                litellm_config,
+                env,
+                bind=bind,
+                router_port=router_port,
+                vllm_port=port,
+                workers=num_workers(hardware.cpu_cores),
+            )
+        except (RuntimeError, ValueError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        endpoint = f"http://{local_host(bind)}:{router_port}/v1"
+        windows = _windows(endpoint, litellm_config, env, native_args.max_model_len)
+    else:
+        assert manager is not None and rt is not None
+
+        def _measure_free_vram() -> float:
+            # Called after old containers are removed, so their VRAM counts as free.
+            nonlocal free_vram_gb
+            free_vram_gb = detect().primary_gpu_vram_free_gb
+            return free_vram_gb
+
+        typer.echo(f"Checking for existing {label} container...")
+
+        def _confirm(prompt: str) -> bool:
+            return typer.confirm(prompt, default=False)
+
+        tty = sys.stdout.isatty()
+        last_emit = float("-inf")
+        pull_announced = False
+
+        def _emit(msg: str, elapsed: float) -> None:
+            nonlocal last_emit
+            if tty:
+                typer.echo(f"\r\033[K{msg}", nl=False)
+            elif elapsed - last_emit >= _PROGRESS_THROTTLE_SECONDS:
+                typer.echo(msg)
+                last_emit = elapsed
+
+        def _pull_progress(done: int, total: int, elapsed: float) -> None:
+            nonlocal pull_announced
+            if not pull_announced:
+                pull_announced = True
+                typer.echo(
+                    f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
+                    "First pull can take 10-30 minutes depending on your connection."
+                    if not llamacpp
+                    else f"Pulling llama.cpp image ({manager.image})."
+                )
+            mins, secs = divmod(int(elapsed), 60)
+            _emit(
+                f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
+                elapsed,
+            )
+
+        def _wait_progress(elapsed: float, last_log: str | None) -> None:
+            mins, secs = divmod(int(elapsed), 60)
+            snippet = (last_log or "starting up...").strip()
+            if len(snippet) > _WAIT_LOG_MAX_CHARS:
+                snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
+            _emit(f"  Waiting for {label} ({mins}m{secs:02d}s) | {snippet}", elapsed)
+
+        try:
+            container_id, reused, resolved = manager.reconcile(
+                specs=selected_specs,
+                gpu=use_gpu,
+                total_vram_gb=total_vram_gb,
+                free_vram_gb=_measure_free_vram,
+                overrides=overrides,
+                hf_token=hf_token,
+                assume_yes=yes,
+                confirm=_confirm,
+                on_pull_progress=_pull_progress,
+            )
+        except RuntimeError as exc:
+            if tty:
+                typer.echo("")
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        if tty and pull_announced:
+            typer.echo("")
+
+        if resolved is not None:
+            if total_vram_gb > 0:
+                typer.echo(
+                    f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
+                    f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
+                    f"{free_vram_gb:.1f} GB free)"
+                )
+                typer.echo(
+                    f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
+                    f"overhead {resolved.overhead_gb:.1f} GB + "
+                    f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
+                )
+            if llamacpp:
+                where = "GPU" if hardware.has_nvidia_gpu else "CPU"
+                typer.echo(
+                    f"llama.cpp: context {resolved.max_model_len} tokens, "
+                    f"KV cache {resolved.kv_budget_gb:.1f} GB, all layers on {where}"
+                )
+            else:
+                typer.echo(f"Auto-tuned: {_tuned(resolved)}")
+
+        if reused:
+            typer.echo(f"Reusing existing {label} container: {container_id}")
+        else:
+            typer.echo(f"{label} container started: {container_id}")
+
+        from relaylm.container.runtime import container_logs, container_status
+        from relaylm.container.vllm import explain_startup_failure
+
+        typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
+        last_emit = float("-inf")
+        ready_start = time.monotonic()
+        ready = manager.wait_until_ready(
+            timeout=900.0,
+            container_id=container_id,
+            on_tick=_wait_progress,
+        )
         if tty:
             typer.echo("")
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    if tty and pull_announced:
-        typer.echo("")
-
-    if resolved is not None:
-        if total_vram_gb > 0:
-            typer.echo(
-                f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
-                f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
-                f"{free_vram_gb:.1f} GB free)"
-            )
-            typer.echo(
-                f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
-                f"overhead {resolved.overhead_gb:.1f} GB + "
-                f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
-            )
-        if llamacpp:
-            where = "GPU" if hardware.has_nvidia_gpu else "CPU"
-            typer.echo(
-                f"llama.cpp: context {resolved.max_model_len} tokens, "
-                f"KV cache {resolved.kv_budget_gb:.1f} GB, all layers on {where}"
-            )
-        else:
-            typer.echo(
-                f"Auto-tuned: --max-model-len {resolved.max_model_len} "
-                f"--max-num-seqs {resolved.max_num_seqs} "
-                f"--gpu-memory-utilization {resolved.util:.2f}"
-            )
-
-    if reused:
-        typer.echo(f"Reusing existing {label} container: {container_id}")
-    else:
-        typer.echo(f"{label} container started: {container_id}")
-
-    from relaylm.container.runtime import container_logs, container_status
-    from relaylm.container.vllm import explain_startup_failure
-
-    typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
-    last_emit = float("-inf")
-    ready_start = time.monotonic()
-    ready = manager.wait_until_ready(
-        timeout=900.0,
-        container_id=container_id,
-        on_tick=_wait_progress,
-    )
-    if tty:
-        typer.echo("")
-    if not ready:
-        status = container_status(rt, container_id)
-        if status in ("exited", "dead"):
-            # A Python traceback runs ~50 lines; 80 keeps the root cause.
-            advice = explain_startup_failure(
-                container_logs(rt, container_id, 80),
-                selected_specs[0].name,
-                bool(hf_token),
-            )
-            typer.echo(
-                f"{label} container exited during startup (status: {status}).\n"
-                f"{advice}\nFull logs: `{rt} logs {container_id}`",
-                err=True,
-            )
-        else:
-            typer.echo(
-                f"{label} did not become ready within 15 minutes. "
-                f"Check container logs: `{rt} logs {container_id}`",
-                err=True,
-            )
-        raise typer.Exit(code=1)
-    ready_elapsed = int(time.monotonic() - ready_start)
-    typer.echo(
-        f"{label} ready at {manager.endpoint_url} "
-        f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
-    )
-
-    from relaylm.router.litellm import LiteLLMManager
-
-    endpoint = manager.endpoint_url
-    if router == "none":
-        LiteLLMManager(rt, port=router_port).remove()
-    else:
-        typer.echo("Starting prompt router (LiteLLM)...")
-        started = _start_router(rt, router_port, selected_specs[0].name)
-        if started is None:
+        if not ready:
+            status = container_status(rt, container_id)
+            if status in ("exited", "dead"):
+                # A Python traceback runs ~50 lines; 80 keeps the root cause.
+                advice = explain_startup_failure(
+                    container_logs(rt, container_id, 80),
+                    selected_specs[0].name,
+                    bool(hf_token),
+                )
+                typer.echo(
+                    f"{label} container exited during startup (status: {status}).\n"
+                    f"{advice}\nFull logs: `{rt} logs {container_id}`",
+                    err=True,
+                )
+            else:
+                typer.echo(
+                    f"{label} did not become ready within 15 minutes. "
+                    f"Check container logs: `{rt} logs {container_id}`",
+                    err=True,
+                )
             raise typer.Exit(code=1)
-        endpoint, windows = started
+        ready_elapsed = int(time.monotonic() - ready_start)
+        typer.echo(
+            f"{label} ready at {manager.endpoint_url} "
+            f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
+        )
+
+        from relaylm.router.litellm import LiteLLMManager
+
+        endpoint = manager.endpoint_url
+        if router == "none":
+            LiteLLMManager(rt, port=router_port).remove()
+        else:
+            typer.echo("Starting prompt router (LiteLLM)...")
+            started = _start_router(
+                rt,
+                router_port,
+                selected_specs[0].name,
+                host=bind if team else "127.0.0.1",
+                workers=workers,
+                team=team,
+            )
+            if started is None:
+                raise typer.Exit(code=1)
+            endpoint, windows = started
 
     create_backup()
     config = load_config()
@@ -568,12 +719,19 @@ def setup(
     config.setdefault("fallback", {"order": ["local"], "timeout_seconds": 30})
     config["router"] = {
         "type": router,
-        "host": "127.0.0.1",
+        "host": bind if team else "127.0.0.1",
         "port": port if router == "none" else router_port,
         "vllm_port": port,
     }
     if router != "none":
         config["router"].update(windows)
+    if team:
+        config["mode"] = "team"
+        config["install"] = "native" if native else "container"
+        config["router"]["workers"] = workers
+    else:
+        config.pop("mode", None)
+        config.pop("install", None)
     save_config(config)
 
     from relaylm.agents.detector import run_autoconfig
@@ -584,9 +742,16 @@ def setup(
         cc_file = config.get("agents", {}).get("claude-code", {}).get("config_file")
         if cc_file and claude_code.remove(Path(cc_file)):
             typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
-    # After the router config is saved, so agent files get the new port.
-    typer.echo(run_autoconfig().summary)
+    if not team:
+        # After the router config is saved, so agent files get the new port.
+        # A team server isn't where the coding agents run.
+        typer.echo(run_autoconfig().summary)
 
+    if team and bind in ("0.0.0.0", "::"):
+        import socket
+
+        # Teammates connect from other machines, so print a name they can use.
+        endpoint = f"http://{socket.gethostname()}:{router_port}/v1"
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
     typer.echo(f"Setup complete! Router ready at {endpoint}")
     if router != "none":
@@ -595,9 +760,16 @@ def setup(
         typer.echo(
             f"Use model '{AUTO_MODEL}' for automatic routing ('local' or a "
             "provider name to pin one).\n"
-            f"API key for the router: {master_key()}\n"
-            "Run `relaylm autoconfig --claude-code` to route Claude Code too."
+            f"API key for the router: {master_key()}"
         )
+        if team:
+            typer.echo(
+                "On each developer's machine, point the agent at this URL and key."
+            )
+        else:
+            typer.echo(
+                "Run `relaylm autoconfig --claude-code` to route Claude Code too."
+            )
 
 
 @providers_app.command()
@@ -642,13 +814,28 @@ def add(
     if router_cfg.get("type") == "litellm" and models:
         from relaylm.router.litellm import LiteLLMManager
 
+        if config.get("install") == "native":
+            typer.echo(
+                "Provider saved. Apply it with `sudo relaylm setup --team "
+                "--native --yes`."
+            )
+            return
         typer.echo("Updating prompt router...")
         rt = config.get("container_runtime", "docker")
         router_port = router_cfg.get("port", 4000)
+        host = router_cfg.get("host", "127.0.0.1")
+        workers = router_cfg.get("workers")
         # Keys are not in the reuse signature, so a rotated key needs a new
         # container.
-        LiteLLMManager(rt, port=router_port).remove()
-        started = _start_router(rt, router_port, models[0]["name"])
+        LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
+        started = _start_router(
+            rt,
+            router_port,
+            models[0]["name"],
+            host=host,
+            workers=workers,
+            team=config.get("mode") == "team",
+        )
         if started is None:
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
             raise typer.Exit(code=1)

@@ -327,3 +327,11 @@ class TestContainerArgs:
         bad = MagicMock(returncode=0, stdout="not json", stderr="")
         with patch("subprocess.run", return_value=bad):
             assert runtime.container_args("docker", "cid") == []
+
+
+def test_run_container_binds_given_host() -> None:
+    completed = MagicMock(returncode=0, stdout="cid", stderr="")
+    with patch("subprocess.run", return_value=completed) as run:
+        runtime.run_container("docker", "img", ports={4000: 4000}, host="0.0.0.0")
+    cmd = run.call_args.args[0]
+    assert cmd[cmd.index("-p") + 1] == "0.0.0.0:4000:4000"

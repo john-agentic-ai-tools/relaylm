@@ -52,7 +52,10 @@ providers:
 | `fallback.order` | array | no | Provider fallback priority |
 | `fallback.timeout_seconds` | int | no | Fallback request timeout |
 | `router.type` | string | no | Prompt router: `litellm` or `none` |
-| `router.host` | string | no | Router bind address |
+| `router.host` | string | no | Router bind address (`127.0.0.1`, or `--bind` in team mode) |
+| `router.workers` | int | no | Team mode: LiteLLM worker processes |
+| `mode` | string | no | `team` when set up with `--team`; absent otherwise |
+| `install` | string | no | Team mode: `container` or `native` (systemd) |
 | `router.port` | int | no | Port agents connect to (router, or vLLM when `type: none`) |
 | `router.vllm_port` | int | no | vLLM port |
 | `providers` | object | no | Configured external providers |

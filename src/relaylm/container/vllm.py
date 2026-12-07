@@ -55,6 +55,14 @@ _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
 _MAX_MODEL_LEN_CAP = 32768  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
+# Team mode: a dedicated server, so take vLLM's own default share of VRAM.
+# Fixed rather than measured, so a re-run while vLLM holds the GPU renders
+# the same args and doesn't restart it.
+TEAM_GPU_UTIL = 0.90
+# Expected live context per request; sets how many requests share the KV cache.
+_TEAM_AVG_CONTEXT = 8192
+_TEAM_SEQS_MIN = 8
+_TEAM_SEQS_MAX = 256
 
 
 def _tool_args(model_name: str) -> list[str]:
@@ -73,6 +81,10 @@ class VLLMOverrides:
     gpu_memory_utilization: float | None = None
     max_model_len: int | None = None
     max_num_seqs: int | None = None
+    # Team mode: size for many users across `tensor_parallel_size` GPUs.
+    # None (not False/1) so single-user container signatures stay unchanged.
+    team: bool | None = None
+    tensor_parallel_size: int | None = None
 
 
 @dataclass
@@ -107,9 +119,13 @@ def build_vllm_args(
         raise ValueError("build_vllm_args requires at least one ModelSpec")
     overrides = overrides or VLLMOverrides()
     primary = specs[0]
+    team = bool(overrides.team)
+    tp = overrides.tensor_parallel_size or 1
 
     if overrides.gpu_memory_utilization is not None:
         util = float(overrides.gpu_memory_utilization)
+    elif team:
+        util = TEAM_GPU_UTIL
     elif total_vram_gb > 0:
         util = _clamp(
             (free_vram_gb / total_vram_gb) * _UTIL_HEADROOM, _UTIL_MIN, _UTIL_MAX
@@ -118,8 +134,10 @@ def build_vllm_args(
         util = _UTIL_MIN
     util = round(util, 2)
 
-    budget_gb = total_vram_gb * util
-    kv_budget_gb = max(0.0, budget_gb - primary.weights_gb - primary.overhead_gb)
+    # total_vram_gb is per GPU; with tensor parallel every rank gets `util` of it.
+    budget_gb = total_vram_gb * util * tp
+    fixed_gb = primary.min_runtime_gb(0, tp)
+    kv_budget_gb = max(0.0, budget_gb - fixed_gb)
     if overrides.max_model_len is not None:
         max_model_len = int(overrides.max_model_len)
     elif primary.kv_bytes_per_token > 0 and kv_budget_gb > 0:
@@ -130,11 +148,15 @@ def build_vllm_args(
     else:
         max_model_len = 2048
 
-    max_num_seqs = (
-        int(overrides.max_num_seqs)
-        if overrides.max_num_seqs is not None
-        else _DEFAULT_MAX_NUM_SEQS
-    )
+    if overrides.max_num_seqs is not None:
+        max_num_seqs = int(overrides.max_num_seqs)
+    elif team and primary.kv_bytes_per_token > 0:
+        kv_tokens = kv_budget_gb * 1024**3 / primary.kv_bytes_per_token
+        max_num_seqs = int(
+            _clamp(kv_tokens // _TEAM_AVG_CONTEXT, _TEAM_SEQS_MIN, _TEAM_SEQS_MAX)
+        )
+    else:
+        max_num_seqs = _DEFAULT_MAX_NUM_SEQS
 
     args: list[str] = ["--model", primary.name]
     args.extend(
@@ -145,16 +167,18 @@ def build_vllm_args(
             str(max_model_len),
             "--max-num-seqs",
             str(max_num_seqs),
-            *_tool_args(primary.name),
         ]
     )
+    if tp > 1:
+        args.extend(["--tensor-parallel-size", str(tp)])
+    args.extend(_tool_args(primary.name))
     return ResolvedVLLMArgs(
         args=args,
         util=util,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
         weights_gb=primary.weights_gb,
-        overhead_gb=primary.overhead_gb,
+        overhead_gb=fixed_gb - primary.weights_gb,
         kv_budget_gb=kv_budget_gb,
     )
 

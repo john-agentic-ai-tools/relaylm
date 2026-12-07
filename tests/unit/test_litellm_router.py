@@ -280,3 +280,37 @@ class TestCloudWindow:
         with patch("urllib.request.urlopen", side_effect=OSError):
             got = litellm.cloud_window("http://x:4000/v1", "k", ["openai"])
         assert got == litellm.DEFAULT_CLOUD_WINDOW
+
+
+class TestTeam:
+    def test_native_api_base_and_timeout(self) -> None:
+        cfg, _ = litellm.router_inputs(
+            "m", {"mode": "team"}, api_base="http://127.0.0.1:8000/v1"
+        )
+        assert cfg["model_list"][0]["litellm_params"]["api_base"] == (
+            "http://127.0.0.1:8000/v1"
+        )
+        assert cfg["litellm_settings"]["request_timeout"] == 600
+
+    def test_single_user_has_no_timeout(self) -> None:
+        cfg = litellm.build_litellm_config("m", {}, ["local"])
+        assert "request_timeout" not in cfg["litellm_settings"]
+
+    @pytest.mark.parametrize(("cores", "workers"), [(2, 1), (16, 4), (128, 8)])
+    def test_num_workers(self, cores: int, workers: int) -> None:
+        assert litellm.num_workers(cores) == workers
+
+    def test_bind_host_and_workers_reach_container(self) -> None:
+        mgr = litellm.LiteLLMManager("docker", host="0.0.0.0", workers=4)
+        ok = MagicMock(returncode=0, stdout="rid", stderr="")
+        with (
+            patch.object(litellm, "list_managed_containers", return_value=[]),
+            patch.object(litellm, "ensure_network"),
+            patch.object(litellm, "image_exists", return_value=True),
+            patch.object(litellm, "run_container", return_value=ok) as run,
+        ):
+            mgr.reconcile({"model_list": []}, {})
+        kw = run.call_args.kwargs
+        assert kw["host"] == "0.0.0.0"
+        assert kw["extra_args"][-2:] == ["--num_workers", "4"]
+        assert mgr.endpoint_url == "http://127.0.0.1:4000/v1"

@@ -60,6 +60,7 @@ def run_container(
     labels: dict[str, str] | None = None,
     network: str | None = None,
     network_alias: str | None = None,
+    host: str = "127.0.0.1",
 ) -> subprocess.CompletedProcess[str]:
     cmd = [runtime, "run", "-d", "--ipc=host"]
     if network:
@@ -68,8 +69,9 @@ def run_container(
         cmd.extend(["--network-alias", network_alias])
     if ports:
         for host_port, container_port in ports.items():
-            # Loopback only: vLLM has no auth, so never expose it to the LAN.
-            cmd.extend(["-p", f"127.0.0.1:{host_port}:{container_port}"])
+            # Loopback by default: vLLM has no auth, so never expose it to
+            # the LAN. Only team mode's LiteLLM (master key) passes another host.
+            cmd.extend(["-p", f"{host}:{host_port}:{container_port}"])
     if volumes:
         for v in volumes:
             cmd.extend(["-v", v])
