@@ -34,6 +34,22 @@ class TestModelSpecMath:
         # 2 (K+V) * 1024 * 24 * 2 (fp16) = 98304 bytes for the small model.
         assert small.kv_bytes_per_token == 2 * 1024 * 24 * 2
 
+    def test_kv_bytes_use_kv_heads_not_hidden_size(self) -> None:
+        # Qwen3-4B: 2 (K+V) x 8 KV heads x 128 x 36 layers x 2 bytes.
+        spec = find("Qwen/Qwen3-4B")
+        assert spec is not None
+        assert spec.kv_bytes_per_token == 147_456
+
+    def test_kv_cache_is_fp16_for_int4_weights(self) -> None:
+        m = ModelSpec(
+            name="x", params_b=4.0, hidden_size=2560, num_layers=36, dtype="int4",
+            kv_dim=1024,
+        )  # fmt: skip
+        assert m.kv_bytes_per_token == 147_456
+
+    def test_heuristic_spec_assumes_gqa(self) -> None:
+        assert heuristic_spec("org/Some-7B-Model").kv_dim == 1024
+
     def test_min_runtime_grows_with_context(self) -> None:
         m = ModelSpec(name="x", params_b=0.6, hidden_size=1024, num_layers=24)
         assert m.min_runtime_gb(2048) < m.min_runtime_gb(8192)
@@ -52,6 +68,7 @@ class TestRegistryEntries:
         for m in REGISTRY:
             assert m.params_b > 0
             assert m.hidden_size > 0
+            assert 0 < m.kv_dim <= m.hidden_size
             assert m.num_layers > 0
             assert m.dtype in {"fp16", "bf16", "int8", "int4", "fp32"}
             assert m.min_ram_gb > 0

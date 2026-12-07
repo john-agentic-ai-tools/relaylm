@@ -47,8 +47,9 @@ class TestSelectModel:
 
     def test_skips_models_without_tool_calling(self) -> None:
         # 8 GB card shared with another app: gemma-3-1b fits but can't call tools.
+        # Llama-3.2-1B (gated) is unavailable, so gemma-3-1b is the biggest fit.
         hp = _hardware(free_vram=4.9, total_vram=8.0, ram=32.0)
-        chosen = select_model(hp)
+        chosen = select_model(hp, is_available=lambda s: "llama" not in s.name)
         assert chosen is not None and chosen.name == "Qwen/Qwen3-0.6B"
 
     def test_returns_none_when_no_gpu(self) -> None:
