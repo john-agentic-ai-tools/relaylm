@@ -140,7 +140,6 @@ def build_vllm_args(
             str(max_model_len),
             "--max-num-seqs",
             str(max_num_seqs),
-            "--enforce-eager",
             *_tool_args(primary.name),
         ]
     )

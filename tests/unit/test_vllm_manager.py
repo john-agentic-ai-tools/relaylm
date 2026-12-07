@@ -92,7 +92,8 @@ class TestBuildVllmArgs:
         # 0.6B model + 4 GB KV budget = plenty of context.
         assert r.max_model_len > 2048
         assert r.max_num_seqs == 1
-        assert "--enforce-eager" in r.args
+        # CUDA graphs on: eager mode cut decode from 117 to 45 tok/s (011 plan).
+        assert "--enforce-eager" not in r.args
         # First flag emitted is the model.
         assert r.args[0:2] == ["--model", "Qwen/Qwen3-0.6B"]
 
