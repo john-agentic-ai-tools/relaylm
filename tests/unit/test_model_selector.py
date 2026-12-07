@@ -1,6 +1,8 @@
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import REGISTRY, ModelSpec
+from relaylm.models.registry import find as find_spec
 from relaylm.models.selector import (
+    pick_backend,
     resolve_specs,
     select_model,
     validate_models,
@@ -99,3 +101,48 @@ class TestValidateModels:
 
     def test_empty_model_list(self) -> None:
         assert validate_models([]) == []
+
+
+def _cpu(*, available: float, cores: int = 4) -> HardwareProfile:
+    return HardwareProfile(ram_gb=14.0, cpu_cores=cores, ram_available_gb=available)
+
+
+class TestPickBackend:
+    def test_no_gpu_uses_llamacpp(self) -> None:
+        assert pick_backend(_cpu(available=9.0)) == "llamacpp"
+
+    def test_threshold_is_24gb_of_total_vram(self) -> None:
+        assert pick_backend(_hardware(free_vram=7.0, total_vram=8.0)) == "llamacpp"
+        assert pick_backend(_hardware(free_vram=2.0, total_vram=23.9)) == "llamacpp"
+        assert pick_backend(_hardware(free_vram=2.0, total_vram=24.0)) == "vllm"
+
+
+class TestSelectGguf:
+    def test_laptop_gets_4b(self) -> None:
+        # i7-7600U: 4 logical cores, ~9 GB free.
+        chosen = select_model(_cpu(available=9.0), backend="llamacpp")
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-4B"
+
+    def test_two_cores_cap_at_1_7b(self) -> None:
+        chosen = select_model(_cpu(available=9.0, cores=2), backend="llamacpp")
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-1.7B"
+
+    def test_none_when_ram_too_small(self) -> None:
+        assert select_model(_cpu(available=1.0), backend="llamacpp") is None
+
+    def test_gpu_uses_free_vram_without_core_cap(self) -> None:
+        hp16 = _hardware(free_vram=16.0, total_vram=16.0)
+        hp8 = _hardware(free_vram=6.7, total_vram=8.0)
+        chosen16 = select_model(hp16, backend="llamacpp")
+        chosen8 = select_model(hp8, backend="llamacpp")
+        assert chosen16 is not None and chosen16.name == "Qwen/Qwen3-14B"
+        assert chosen8 is not None and chosen8.name == "Qwen/Qwen3-4B"
+
+    def test_only_gguf_models(self) -> None:
+        seen: list[str] = []
+        select_model(
+            _cpu(available=64.0, cores=64),
+            backend="llamacpp",
+            is_available=lambda s: seen.append(s.name) or False,
+        )
+        assert seen and all(find_spec(n).gguf for n in seen)  # type: ignore[union-attr]

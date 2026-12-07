@@ -46,7 +46,6 @@ def _run(
     hw: HardwareProfile = HW,
     access: str | Callable[[str, str | None], str] = "ok",
     router: MagicMock | None = None,
-    connect: MagicMock | None = None,
     autoconfig: MagicMock | None = None,
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
@@ -54,7 +53,6 @@ def _run(
     with (
         patch("relaylm.router.litellm.LiteLLMManager", return_value=router),
         patch("relaylm.container.runtime.ensure_network"),
-        patch("relaylm.container.runtime.connect_network", connect or MagicMock()),
         patch("relaylm.models.access.check_access", side_effect=check),
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
@@ -81,11 +79,8 @@ def test_setup_uses_port_and_saves_it() -> None:
 
 def test_setup_starts_router_by_default() -> None:
     router = _router()
-    connect = MagicMock()
-    result, _ = _run([], _manager(), router=router, connect=connect)
+    result, _ = _run([], _manager(), router=router)
     assert result.exit_code == 0, result.output
-    # The router reaches vLLM only through this network alias.
-    connect.assert_called_once_with("docker", "relaylm", "cid", "relaylm-vllm")
     router.reconcile.assert_called_once()
     assert "relaylm-auto" in result.output
     assert "API key for the router: sk-" in result.output
@@ -223,6 +218,7 @@ def test_providers_add_recreates_router_so_new_key_applies() -> None:
     ]["tiers"]
     assert tiers["COMPLEX"] == "anthropic"
 
+
 def test_setup_explains_why_container_exited() -> None:
     manager = _manager()
     manager.wait_until_ready.return_value = False
@@ -250,3 +246,63 @@ def test_router_none_removes_claude_code_env(tmp_path) -> None:
     result, _ = _run(["--router", "none"], _manager())
     assert result.exit_code == 0, result.output
     assert json.loads(settings.read_text()) == {"env": {"FOO": "1"}}
+
+
+LAPTOP = HardwareProfile(ram_gb=14.0, cpu_cores=4, ram_available_gb=9.0)
+
+
+def test_cpu_setup_uses_llamacpp() -> None:
+    manager = _manager()
+    result, cls = _run([], manager, hw=LAPTOP)
+    assert result.exit_code == 0, result.output
+    assert cls.call_args.kwargs["backend"] == "llamacpp"
+    assert cls.call_args.kwargs["gpu"] is False
+    assert "no NVIDIA GPU" in result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]
+
+
+def test_small_gpu_uses_llamacpp_big_gpu_vllm() -> None:
+    small = HardwareProfile(
+        ram_gb=32.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[8.0],
+        gpu_vram_free_gb=[7.5],
+    )
+    _, cls = _run([], _manager(), hw=small)
+    assert cls.call_args.kwargs["backend"] == "llamacpp"
+    assert cls.call_args.kwargs["gpu"] is True
+    _, cls = _run([], _manager(), hw=HW)
+    assert cls.call_args.kwargs["backend"] == "vllm"
+
+
+def test_llamacpp_probes_gguf_file() -> None:
+    probed: list[tuple[str, ...]] = []
+
+    def check(*args: str) -> str:
+        probed.append(args)
+        return "ok"
+
+    result, _ = _run(["--models", "Qwen/Qwen3-4B"], _manager(), hw=LAPTOP, access=check)
+    assert result.exit_code == 0, result.output
+    assert probed == [("Qwen/Qwen3-4B-GGUF", None, "Qwen3-4B-Q4_K_M.gguf")]
+
+
+def test_llamacpp_rejects_model_without_gguf() -> None:
+    manager = _manager()
+    result, _ = _run(
+        ["--models", "meta-llama/Llama-3.2-3B-Instruct"], manager, hw=LAPTOP
+    )
+    assert result.exit_code == 2
+    assert "Qwen/Qwen3-4B" in result.output
+    manager.reconcile.assert_not_called()
+
+
+def test_saved_non_gguf_model_is_reselected_on_llamacpp() -> None:
+    save_config({"models": [{"name": "mistralai/Mistral-7B-Instruct-v0.3"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    result, _ = _run([], manager, hw=LAPTOP)
+    assert result.exit_code == 0, result.output
+    specs = manager.reconcile.call_args.kwargs["specs"]
+    assert [s.name for s in specs] == ["Qwen/Qwen3-4B"]

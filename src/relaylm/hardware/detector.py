@@ -28,8 +28,13 @@ class HardwareProfile:
         has_nvidia_gpu: bool = False,
         gpu_vram_gb: list[float] | None = None,
         gpu_vram_free_gb: list[float] | None = None,
+        ram_available_gb: float | None = None,
     ):
         self.ram_gb = ram_gb
+        # Free RAM right now; llama.cpp on CPU sizes against this, not the total.
+        self.ram_available_gb = (
+            ram_available_gb if ram_available_gb is not None else ram_gb
+        )
         self.cpu_cores = cpu_cores
         self.has_nvidia_gpu = has_nvidia_gpu
         self.gpu_vram_gb = gpu_vram_gb or []
@@ -50,21 +55,35 @@ class HardwareProfile:
 
     def __repr__(self) -> str:
         return (
-            f"HardwareProfile(ram={self.ram_gb}GB, cpu={self.cpu_cores} cores, "
+            f"HardwareProfile(ram={self.ram_gb}GB "
+            f"({self.ram_available_gb}GB available), cpu={self.cpu_cores} cores, "
             f"nvidia={self.has_nvidia_gpu}, "
             f"vram_total={self.gpu_vram_gb}, vram_free={self.gpu_vram_free_gb})"
         )
 
 
 def _read_meminfo() -> float:
+    return _read_meminfo_field("MemTotal:") or _read_sysctl_mem()
+
+
+def _read_mem_available() -> float:
+    """Free RAM incl. reclaimable cache; total where /proc/meminfo is absent."""
+    return _read_meminfo_field("MemAvailable:") or _read_meminfo()
+
+
+def _read_meminfo_field(field: str) -> float | None:
     try:
         with open("/proc/meminfo") as f:
             for line in f:
-                if line.startswith("MemTotal:"):
+                if line.startswith(field):
                     kb = int(line.split()[1])
                     return round(kb / 1024 / 1024, 1)
     except FileNotFoundError:
         pass
+    return None
+
+
+def _read_sysctl_mem() -> float:
     try:
         result = subprocess.run(
             ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5
@@ -124,4 +143,5 @@ def detect() -> HardwareProfile:
         has_nvidia_gpu=has_nvidia,
         gpu_vram_gb=vram_total,
         gpu_vram_free_gb=vram_free,
+        ram_available_gb=_read_mem_available(),
     )

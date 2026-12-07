@@ -81,17 +81,17 @@ def setup(
     runtime: str | None = typer.Option(
         None, "--runtime", help="Force container runtime: podman or docker"
     ),
-    port: int = typer.Option(8000, "--port", help="vLLM port"),
+    port: int = typer.Option(8000, "--port", help="Local model server port"),
     router: str = typer.Option(
         "litellm",
         "--router",
-        help="Prompt router: litellm (default) or none (agents talk to vLLM).",
+        help="Prompt router: litellm (default) or none (agents use the model server).",
     ),
     router_port: int = typer.Option(4000, "--router-port", help="Prompt router port"),
     max_model_len: int | None = typer.Option(
         None,
         "--max-model-len",
-        help="Advanced: override the auto-computed vLLM max-model-len.",
+        help="Advanced: override the context length (max-model-len, llama.cpp -c).",
     ),
     max_num_seqs: int | None = typer.Option(
         None,
@@ -110,9 +110,11 @@ def setup(
     from relaylm.container.runtime import detect_runtime
     from relaylm.hardware.detector import detect
     from relaylm.models.access import check_access, gated_help
-    from relaylm.models.registry import ModelSpec
+    from relaylm.models.registry import REGISTRY, ModelSpec
     from relaylm.models.registry import find as find_spec
     from relaylm.models.selector import (
+        VLLM_MIN_VRAM_GB,
+        pick_backend,
         resolve_specs,
         select_model,
         spec_to_config_entry,
@@ -159,7 +161,31 @@ def setup(
 
     from relaylm.container.vllm import VLLM_IMAGE, VLLMManager, VLLMOverrides
 
-    manager = VLLMManager(runtime=rt, port=port)
+    backend = pick_backend(hardware)
+    llamacpp = backend == "llamacpp"
+    if not hardware.has_nvidia_gpu:
+        why = "no NVIDIA GPU"
+    elif llamacpp:
+        why = (
+            f"GPU 0 has {hardware.primary_gpu_vram_gb:.1f} GB "
+            f"< {VLLM_MIN_VRAM_GB:.0f} GB VRAM"
+        )
+    else:
+        why = f"GPU 0 has {hardware.primary_gpu_vram_gb:.1f} GB VRAM"
+    manager = VLLMManager(
+        runtime=rt, port=port, backend=backend, gpu=hardware.has_nvidia_gpu
+    )
+    label = manager.label
+    typer.echo(f"Backend: {label} ({why})")
+    if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
+        typer.echo("Note: llama.cpp ignores --gpu-memory-util and --max-num-seqs.")
+
+    def _probe(spec: ModelSpec) -> tuple[str, str]:
+        """(repo, access) for the file the backend will download."""
+        if llamacpp:
+            repo, file = spec.gguf_repo_file
+            return repo, check_access(repo, hf_token, file)
+        return spec.name, check_access(spec.name, hf_token)
 
     hf_token = os.environ.get("HF_TOKEN")
     if not hf_token and not yes:
@@ -186,12 +212,20 @@ def setup(
             raise typer.Exit(code=2)
         if len(model_list) > 1:
             typer.echo(
-                "Error: vLLM serves one model per process; pass a single model "
+                f"Error: {label} serves one model per process; pass a single model "
                 "to --models.",
                 err=True,
             )
             raise typer.Exit(code=2)
         selected_specs = resolve_specs(model_list)
+        if llamacpp and selected_specs[0].gguf is None:
+            usable = ", ".join(s.name for s in REGISTRY if s.gguf)
+            typer.echo(
+                f"Error: llama.cpp needs a GGUF build of '{model_list[0]}', and "
+                f"RelayLM knows none. Models it can serve: {usable}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
         for name, spec in zip(model_list, selected_specs):
             if find_spec(name) is None:
                 typer.echo(
@@ -200,13 +234,13 @@ def setup(
                     f"(~{spec.params_b:.1f}B FP16). Pass --max-model-len / "
                     f"--gpu-memory-util to tune if needed."
                 )
-        access = check_access(model_list[0], hf_token)
+        repo, access = _probe(selected_specs[0])
         if access == "gated":
-            typer.echo("Error: " + gated_help(model_list[0], bool(hf_token)), err=True)
+            typer.echo("Error: " + gated_help(repo, bool(hf_token)), err=True)
             raise typer.Exit(code=1)
         if access == "missing":
             typer.echo(
-                f"Error: '{model_list[0]}' was not found on Hugging Face "
+                f"Error: '{repo}' was not found on Hugging Face "
                 "(check the spelling; private repos also need HF_TOKEN).",
                 err=True,
             )
@@ -214,21 +248,25 @@ def setup(
     else:
         saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
         running = any(c.status == "running" for c in manager.find_existing())
-        if saved and running:
-            # Our own container holds most of the VRAM right now, so a fresh
+        saved_specs = resolve_specs(saved[:1])
+        # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
+        # can't move to llama.cpp: pick afresh, reconcile replaces the container.
+        if saved and running and not (llamacpp and saved_specs[0].gguf is None):
+            # Our own container holds most of the memory right now, so a fresh
             # selection would see no room. Keep the model it is serving.
-            typer.echo("vLLM is already running; keeping the configured model.")
-            selected_specs = resolve_specs(saved[:1])
+            typer.echo(f"{label} is already running; keeping the configured model.")
+            selected_specs = saved_specs
         else:
             skipped: list[str] = []
 
             def _available(spec: ModelSpec) -> bool:
-                if check_access(spec.name, hf_token) in ("gated", "missing"):
-                    skipped.append(spec.name)
+                repo, access = _probe(spec)
+                if access in ("gated", "missing"):
+                    skipped.append(repo)
                     return False
                 return True
 
-            chosen = select_model(hardware, is_available=_available)
+            chosen = select_model(hardware, backend=backend, is_available=_available)
             for name in skipped:
                 typer.echo(
                     f"Skipping {name}: gated model, your account has no access. "
@@ -236,11 +274,17 @@ def setup(
                     "and set HF_TOKEN to use it."
                 )
             if chosen is None:
-                free_gb = hardware.primary_gpu_vram_free_gb
-                total_gb = hardware.primary_gpu_vram_gb
+                if hardware.has_nvidia_gpu:
+                    free_gb = hardware.primary_gpu_vram_free_gb
+                    total_gb = hardware.primary_gpu_vram_gb
+                    room = f"VRAM ({free_gb:.1f} GB free of {total_gb:.1f} GB total)"
+                else:
+                    room = (
+                        f"RAM ({hardware.ram_available_gb:.1f} GB available "
+                        f"of {hardware.ram_gb:.1f} GB total)"
+                    )
                 typer.echo(
-                    f"No local model fits your available VRAM "
-                    f"({free_gb:.1f} GB free of {total_gb:.1f} GB total).\n"
+                    f"No local model fits your available {room}.\n"
                     "Configure a cloud provider to use cloud inference instead:\n"
                     "  relaylm providers add anthropic --key sk-ant-...\n"
                     "  relaylm providers add openai    --key sk-...",
@@ -251,10 +295,16 @@ def setup(
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
-    typer.echo(
-        f"  weights: {primary.weights_gb:.1f} GB ({primary.params_b}B params, "
-        f"{primary.dtype})"
-    )
+    if llamacpp:
+        typer.echo(
+            f"  weights: {primary.gguf_gb:.1f} GB ({primary.params_b}B params, "
+            f"{primary.gguf_quant} GGUF)"
+        )
+    else:
+        typer.echo(
+            f"  weights: {primary.weights_gb:.1f} GB ({primary.params_b}B params, "
+            f"{primary.dtype})"
+        )
 
     use_gpu = hardware.has_nvidia_gpu
     overrides = VLLMOverrides(
@@ -271,7 +321,7 @@ def setup(
         free_vram_gb = detect().primary_gpu_vram_free_gb
         return free_vram_gb
 
-    typer.echo("Checking for existing vLLM container...")
+    typer.echo(f"Checking for existing {label} container...")
 
     def _confirm(prompt: str) -> bool:
         return typer.confirm(prompt, default=False)
@@ -295,6 +345,8 @@ def setup(
             typer.echo(
                 f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
                 "First pull can take 10-30 minutes depending on your connection."
+                if not llamacpp
+                else f"Pulling llama.cpp image ({manager.image})."
             )
         mins, secs = divmod(int(elapsed), 60)
         _emit(
@@ -307,7 +359,7 @@ def setup(
         snippet = (last_log or "starting up...").strip()
         if len(snippet) > _WAIT_LOG_MAX_CHARS:
             snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
-        _emit(f"  Waiting for vLLM ({mins}m{secs:02d}s) | {snippet}", elapsed)
+        _emit(f"  Waiting for {label} ({mins}m{secs:02d}s) | {snippet}", elapsed)
 
     try:
         container_id, reused, resolved = manager.reconcile(
@@ -341,23 +393,28 @@ def setup(
                 f"overhead {resolved.overhead_gb:.1f} GB + "
                 f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
             )
-        typer.echo(
-            f"Auto-tuned: --max-model-len {resolved.max_model_len} "
-            f"--max-num-seqs {resolved.max_num_seqs} "
-            f"--gpu-memory-utilization {resolved.util:.2f}"
-        )
+        if llamacpp:
+            where = "GPU" if hardware.has_nvidia_gpu else "CPU"
+            typer.echo(
+                f"llama.cpp: context {resolved.max_model_len} tokens, "
+                f"KV cache {resolved.kv_budget_gb:.1f} GB, all layers on {where}"
+            )
+        else:
+            typer.echo(
+                f"Auto-tuned: --max-model-len {resolved.max_model_len} "
+                f"--max-num-seqs {resolved.max_num_seqs} "
+                f"--gpu-memory-utilization {resolved.util:.2f}"
+            )
 
     if reused:
-        typer.echo(f"Reusing existing vLLM container: {container_id}")
+        typer.echo(f"Reusing existing {label} container: {container_id}")
     else:
-        typer.echo(f"vLLM container started: {container_id}")
+        typer.echo(f"{label} container started: {container_id}")
 
     from relaylm.container.runtime import container_logs, container_status
     from relaylm.container.vllm import explain_startup_failure
 
-    typer.echo(
-        "Waiting for vLLM to load models (this can take 5-15 minutes on first run)..."
-    )
+    typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
     last_emit = float("-inf")
     ready_start = time.monotonic()
     ready = manager.wait_until_ready(
@@ -377,36 +434,29 @@ def setup(
                 bool(hf_token),
             )
             typer.echo(
-                f"vLLM container exited during startup (status: {status}).\n"
+                f"{label} container exited during startup (status: {status}).\n"
                 f"{advice}\nFull logs: `{rt} logs {container_id}`",
                 err=True,
             )
         else:
             typer.echo(
-                f"vLLM did not become ready within 15 minutes. "
+                f"{label} did not become ready within 15 minutes. "
                 f"Check container logs: `{rt} logs {container_id}`",
                 err=True,
             )
         raise typer.Exit(code=1)
     ready_elapsed = int(time.monotonic() - ready_start)
     typer.echo(
-        f"vLLM ready at {manager.endpoint_url} "
+        f"{label} ready at {manager.endpoint_url} "
         f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
     )
 
-    from relaylm.container.runtime import connect_network, ensure_network
-    from relaylm.router.litellm import NETWORK, VLLM_ALIAS, LiteLLMManager
+    from relaylm.router.litellm import LiteLLMManager
 
     endpoint = manager.endpoint_url
     if router == "none":
         LiteLLMManager(rt, port=router_port).remove()
     else:
-        try:
-            ensure_network(rt, NETWORK)
-            connect_network(rt, NETWORK, container_id, VLLM_ALIAS)
-        except RuntimeError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
         typer.echo("Starting prompt router (LiteLLM)...")
         router_url = _start_router(rt, router_port, selected_specs[0].name)
         if router_url is None:

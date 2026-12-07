@@ -59,3 +59,11 @@ def test_help_mentions_license_page_and_token() -> None:
     msg = gated_help("meta-llama/Llama-3.2-1B-Instruct", has_token=False)
     assert "https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct" in msg
     assert "HF_TOKEN" in msg
+
+
+def test_probes_given_file() -> None:
+    with patch("urllib.request.urlopen", return_value=_ok()) as urlopen:
+        check_access("Qwen/Qwen3-4B-GGUF", None, "Qwen3-4B-Q4_K_M.gguf")
+    assert urlopen.call_args.args[0].full_url == (
+        "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+    )

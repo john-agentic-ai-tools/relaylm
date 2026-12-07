@@ -11,6 +11,7 @@ from relaylm.container.runtime import (
     PullProgress,
     container_status,
     detect_runtime,
+    ensure_network,
     image_exists,
     list_managed_containers,
     pull_image,
@@ -21,6 +22,7 @@ from relaylm.container.runtime import (
 )
 from relaylm.models.access import gated_help
 from relaylm.models.registry import ModelSpec, tool_parser
+from relaylm.models.selector import MIN_CONTEXT_TOKENS, Backend
 
 WaitTick = Callable[[float, str | None], None]
 ConfirmFn = Callable[[str], bool]
@@ -28,8 +30,14 @@ _EXITED_STATUSES = {"exited", "dead"}
 _STATUS_CHECK_EVERY = 3  # ticks
 
 VLLM_IMAGE = "vllm/vllm-openai:latest"
+LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
+LLAMACPP_CUDA_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"
 LOCAL_PORT = 8000
 CONTAINER_PORT = 8000
+
+# The router reaches the model server by this alias on this network.
+NETWORK = "relaylm"
+VLLM_ALIAS = "relaylm-vllm"
 
 MANAGED_LABEL = "relaylm.managed"
 CONFIG_LABEL = "relaylm.config"
@@ -42,6 +50,7 @@ _UTIL_MAX = 0.95
 _UTIL_HEADROOM = 0.95  # use 95% of free / total ratio (never 100%)
 _MAX_MODEL_LEN_CAP = 32768  # hard ceiling so we don't reserve absurd KV space
 _DEFAULT_MAX_NUM_SEQS = 1
+
 
 def _tool_args(model_name: str) -> list[str]:
     # Coding agents always send tool definitions; vLLM rejects them unless a
@@ -146,6 +155,45 @@ def build_vllm_args(
     )
 
 
+def build_llamacpp_args(
+    specs: list[ModelSpec],
+    *,
+    gpu: bool,
+    overrides: VLLMOverrides | None = None,
+) -> ResolvedVLLMArgs:
+    """llama-server flags for the selected model's GGUF build."""
+    if not specs or specs[0].gguf is None:
+        raise ValueError("build_llamacpp_args requires a ModelSpec with a GGUF build")
+    primary = specs[0]
+    overrides = overrides or VLLMOverrides()
+    ctx = int(overrides.max_model_len or MIN_CONTEXT_TOKENS)
+    repo, file = primary.gguf_repo_file
+    args = [
+        "--hf-repo", repo,
+        "--hf-file", file,
+        "--host", "0.0.0.0",
+        "--port", str(CONTAINER_PORT),
+        "-c", str(ctx),
+        # One slot: with more, llama-server splits the context between them.
+        "-np", "1",
+        # Chat template from the GGUF; needed for tool calls.
+        "--jinja",
+        # Qwen3 thinks before answering by default; far too slow on CPU.
+        "--reasoning-budget", "0",
+    ]  # fmt: skip
+    if gpu:
+        args += ["-ngl", "999"]  # every layer on the GPU
+    return ResolvedVLLMArgs(
+        args=args,
+        util=0.0,
+        max_model_len=ctx,
+        max_num_seqs=1,
+        weights_gb=primary.gguf_gb,
+        overhead_gb=primary.gguf_runtime_gb(0) - primary.gguf_gb,
+        kv_budget_gb=primary.gguf_kv_gb(ctx),
+    )
+
+
 def compute_config_signature(
     *,
     model_names: list[str],
@@ -178,14 +226,32 @@ class ManagedContainer:
 
 
 class VLLMManager:
-    def __init__(self, runtime: str | None = None, port: int = LOCAL_PORT):
+    """Runs the local model server: vLLM or llama.cpp (`backend`)."""
+
+    def __init__(
+        self,
+        runtime: str | None = None,
+        port: int = LOCAL_PORT,
+        backend: Backend = "vllm",
+        gpu: bool = True,
+    ):
         detected = runtime or detect_runtime()
         if detected is None:
             raise RuntimeError("No container runtime found (install Podman or Docker)")
         self.runtime: str = detected
         self.port = port
-        self.image: str = VLLM_IMAGE
+        self.backend: Backend = backend
+        self.label = "vLLM" if backend == "vllm" else "llama.cpp"
+        if backend == "vllm":
+            self.image: str = VLLM_IMAGE
+        else:
+            self.image = LLAMACPP_CUDA_IMAGE if gpu else LLAMACPP_IMAGE
         self.container_id: str | None = None
+
+    def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
+        if self.backend == "llamacpp":
+            return build_llamacpp_args(specs, gpu=gpu).args
+        return _tool_args(specs[0].name)
 
     def _signature(
         self, specs: list[ModelSpec], gpu: bool, overrides: VLLMOverrides | None
@@ -203,14 +269,16 @@ class VLLMManager:
             gpu=gpu,
             port=self.port,
             image=self.image,
-            extra_args=user_args + _tool_args(specs[0].name),
+            # The network is in the signature so containers from before it was
+            # set at start (rootless Podman can't attach them later) get replaced.
+            extra_args=[*user_args, *self._backend_args(specs, gpu), f"net={NETWORK}"],
         )
 
     def image_exists(self) -> bool:
         return image_exists(self.runtime, self.image)
 
     def ensure_image(self, on_progress: PullProgress | None = None) -> bool:
-        """Pull the vLLM image if it's not already present.
+        """Pull the server image if it's not already present.
 
         Returns True when the image was already cached (no pull performed),
         False when a pull was performed. Raises RuntimeError on pull failure.
@@ -235,7 +303,7 @@ class VLLMManager:
         overrides: VLLMOverrides | None = None,
         hf_token: str | None = None,
     ) -> tuple[str, ResolvedVLLMArgs]:
-        """Launch the vLLM container (detached).
+        """Launch the model server container (detached).
 
         Returns (container_id, resolved_args). `resolved_args` carries the
         memory breakdown the CLI may want to echo.
@@ -248,20 +316,33 @@ class VLLMManager:
         if hf_token:
             env["HF_TOKEN"] = hf_token
         volume = f"{Path.home() / '.cache' / 'huggingface'}:/root/.cache/huggingface"
-        resolved = build_vllm_args(
-            specs,
-            total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
-            overrides=overrides,
-        )
+        if self.backend == "llamacpp":
+            # Same host cache folder as vLLM, so no new mount to create.
+            env["LLAMA_CACHE"] = "/root/.cache/huggingface/llama.cpp"
+            if gpu:
+                # llama.cpp spreads layers over every visible GPU; we sized GPU 0.
+                env["CUDA_VISIBLE_DEVICES"] = "0"
+            resolved = build_llamacpp_args(specs, gpu=gpu, overrides=overrides)
+        else:
+            resolved = build_vllm_args(
+                specs,
+                total_vram_gb=total_vram_gb,
+                free_vram_gb=free_vram_gb,
+                overrides=overrides,
+            )
         labels = {
             MANAGED_LABEL: "true",
             CONFIG_LABEL: self._signature(specs, gpu, overrides),
         }
 
+        # Joined at start: rootless Podman's default "pasta" network can't be
+        # connected to another network after the container runs.
+        ensure_network(self.runtime, NETWORK)
         result = run_container(
             runtime=self.runtime,
             image=self.image,
+            network=NETWORK,
+            network_alias=VLLM_ALIAS,
             ports={self.port: CONTAINER_PORT},
             volumes=[volume],
             gpu=gpu,
@@ -271,7 +352,7 @@ class VLLMManager:
         )
         if result.returncode != 0:
             raise RuntimeError(
-                f"Failed to start vLLM container: {result.stderr.strip()}"
+                f"Failed to start {self.label} container: {result.stderr.strip()}"
             )
         container_id = (result.stdout or "").strip()
         self.container_id = container_id
@@ -326,7 +407,7 @@ class VLLMManager:
         if running_mismatch and not assume_yes:
             allowed = (
                 confirm(
-                    "Existing vLLM container has different config "
+                    "Existing model server container has different config "
                     "(models / gpu / port / tuning). Recreate? [y/N]"
                 )
                 if confirm is not None
@@ -334,7 +415,8 @@ class VLLMManager:
             )
             if not allowed:
                 raise RuntimeError(
-                    "Refusing to recreate running vLLM container without confirmation. "
+                    "Refusing to recreate running model server container without "
+                    "confirmation. "
                     "Pass --yes, or stop the existing container manually."
                 )
 

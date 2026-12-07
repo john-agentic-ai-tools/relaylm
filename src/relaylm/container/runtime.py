@@ -58,10 +58,13 @@ def run_container(
     extra_args: list[str] | None = None,
     labels: dict[str, str] | None = None,
     network: str | None = None,
+    network_alias: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [runtime, "run", "-d", "--ipc=host"]
     if network:
         cmd.extend(["--network", network])
+    if network_alias:
+        cmd.extend(["--network-alias", network_alias])
     if ports:
         for host_port, container_port in ports.items():
             # Loopback only: vLLM has no auth, so never expose it to the LAN.
@@ -242,9 +245,3 @@ def _run_idempotent(cmd: list[str]) -> None:
 
 def ensure_network(runtime: str, name: str) -> None:
     _run_idempotent([runtime, "network", "create", name])
-
-
-def connect_network(runtime: str, name: str, container_id: str, alias: str) -> None:
-    _run_idempotent(
-        [runtime, "network", "connect", "--alias", alias, name, container_id]
-    )

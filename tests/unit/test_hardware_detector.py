@@ -1,3 +1,4 @@
+import io
 import subprocess
 from unittest.mock import MagicMock, patch
 
@@ -140,3 +141,13 @@ class TestHardwareProfileVram:
         )
         assert hp.primary_gpu_vram_gb == 8.0
         assert hp.primary_gpu_vram_free_gb == 7.0
+
+
+class TestMemAvailable:
+    def test_reads_mem_available(self) -> None:
+        meminfo = "MemTotal:       14680064 kB\nMemAvailable:    9437184 kB\n"
+        with patch("builtins.open", return_value=io.StringIO(meminfo)):
+            assert detector._read_mem_available() == 9.0
+
+    def test_profile_defaults_available_to_total(self) -> None:
+        assert HardwareProfile(ram_gb=16.0, cpu_cores=4).ram_available_gb == 16.0

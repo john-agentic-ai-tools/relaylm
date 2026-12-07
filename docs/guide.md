@@ -26,11 +26,14 @@
 
 ### GPU Recommendations
 
-GPU acceleration is recommended:
+A GPU is recommended but not required:
 
-- **NVIDIA**: Any CUDA-compatible GPU with 4 GB+ VRAM. More VRAM means
-  RelayLM can pick a larger model automatically.
-- **AMD**: not supported yet. RelayLM runs the CUDA vLLM image only.
+- **NVIDIA, 24 GB+ VRAM**: served by vLLM.
+- **NVIDIA, under 24 GB**: served by llama.cpp with 4-bit GGUF models, which
+  fits a bigger model in the same card than vLLM's fp16 weights would.
+- **No NVIDIA GPU** (Intel/AMD graphics, most laptops): llama.cpp on the CPU.
+  It works, but slowly — see [CPU-only machines](#cpu-only-machines).
+- **AMD GPUs**: not used yet; such machines run on the CPU.
 
 You do not need to pre-classify your hardware. At setup time RelayLM
 measures **free** GPU memory (not just total), looks up architectural
@@ -242,7 +245,56 @@ relaylm setup --runtime docker
 relaylm setup --port 8080
 ```
 
+### Backends
+
+RelayLM picks the model server from **total** VRAM on GPU 0:
+
+| Hardware | Server | Image | Models |
+|---|---|---|---|
+| NVIDIA, 24 GB VRAM or more | vLLM | `vllm/vllm-openai` | fp16, from the registry |
+| NVIDIA, under 24 GB | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server-cuda` | Qwen3 GGUF, all layers on GPU 0 |
+| No NVIDIA GPU | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server` | Qwen3 GGUF, on the CPU |
+
+With llama.cpp, RelayLM uses the official Qwen3 GGUF builds from Hugging
+Face (`Q8_0` for 0.6B/1.7B, `Q4_K_M` for 4B/8B/14B). It picks the largest
+one whose file plus a 16,384-token KV cache fits in 90% of free VRAM — or,
+without a GPU, 90% of *available* RAM. `--models` accepts only those Qwen3
+models on llama.cpp. `--gpu-memory-util` and `--max-num-seqs` are vLLM-only.
+
+Typical picks: 8 GB card → Qwen3-4B, 12 GB → Qwen3-8B, 16 GB → Qwen3-14B.
+
+**Upgrading with a card under 24 GB:** re-running `relaylm setup` replaces
+your vLLM container with llama.cpp (it asks first unless you pass `--yes`).
+If your saved model has no GGUF build, a new model is picked.
+
+#### CPU-only machines
+
+Without a GPU, RelayLM also caps the model at one billion parameters per
+logical CPU core (4 threads → at most 4B), because reading a prompt slows
+down with model size.
+
+Measured on a 2-core / 4-thread i7-7600U laptop with 14 GB RAM
+(Qwen3-4B, `Q4_K_M`):
+
+| | Speed |
+|---|---|
+| Reading the prompt | ~18 tokens/s |
+| Writing the answer, short prompt | ~6 tokens/s |
+| Writing the answer, 4k-token prompt | ~3 tokens/s |
+
+A one-line question answers in a few seconds. A coding agent's first
+request (10–16k tokens of system prompt and tools) takes **10–15 minutes**
+before the first token. Later turns reuse the cached start of the prompt
+and are much faster.
+
+Use the local model for quick, short requests and keep a cloud provider
+configured for the rest: the [prompt router](#prompt-routing) already
+sends hard prompts to the cloud.
+
 ### Auto-Sizing
+
+This section describes vLLM (GPUs with 24 GB or more). For llama.cpp, see
+[Backends](#backends).
 
 When you run `relaylm setup` without `--models`, RelayLM picks a model
 that actually fits your hardware:

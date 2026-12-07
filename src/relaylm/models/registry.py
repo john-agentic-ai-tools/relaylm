@@ -23,6 +23,8 @@ _BYTES_PER_PARAM: dict[str, float] = {
 _CUDA_CONTEXT_GB = 0.5
 # Empirical activation/scratch overhead during a profile pass.
 _ACTIVATION_OVERHEAD_FRACTION = 0.15
+# llama.cpp compute buffers + process, on top of the GGUF file and KV cache.
+_LLAMACPP_OVERHEAD_GB = 0.5
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,11 @@ class ModelSpec:
     num_layers: int
     dtype: str = "fp16"
     min_ram_gb: float = 8.0
+    # llama.cpp build: "<repo>/<file>.gguf" and its size on Hugging Face.
+    gguf: str | None = None
+    gguf_gb: float = 0.0
+    # KV heads x head_dim (smaller than hidden_size with grouped-query attention).
+    kv_dim: int = 0
 
     @property
     def bytes_per_param(self) -> float:
@@ -57,6 +64,24 @@ class ModelSpec:
         kv_gb = (self.kv_bytes_per_token * context_tokens) / 1024**3  # GiB, as VRAM
         return self.weights_gb + self.overhead_gb + kv_gb
 
+    @property
+    def gguf_repo_file(self) -> tuple[str, str]:
+        repo, _, file = (self.gguf or "").rpartition("/")
+        return repo, file
+
+    @property
+    def gguf_quant(self) -> str:
+        # "Qwen3-4B-Q4_K_M.gguf" -> "Q4_K_M"
+        return (self.gguf or "").removesuffix(".gguf").rsplit("-", 1)[-1]
+
+    def gguf_kv_gb(self, context_tokens: int) -> float:
+        # llama.cpp keeps the KV cache in fp16 by default.
+        per_token = 2 * (self.kv_dim or self.hidden_size) * self.num_layers * 2
+        return per_token * context_tokens / 1024**3
+
+    def gguf_runtime_gb(self, context_tokens: int) -> float:
+        return self.gguf_gb + self.gguf_kv_gb(context_tokens) + _LLAMACPP_OVERHEAD_GB
+
 
 # Curated registry. Numbers verified against published HF config.json
 # files. Entries are ordered roughly by size for readability; selection
@@ -68,6 +93,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=1024,
         num_layers=28,
         min_ram_gb=4.0,
+        gguf="Qwen/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
+        gguf_gb=0.6,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-1.7B",
@@ -75,6 +103,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2048,
         num_layers=28,
         min_ram_gb=6.0,
+        gguf="Qwen/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf",
+        gguf_gb=1.71,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-4B",
@@ -82,6 +113,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=2560,
         num_layers=36,
         min_ram_gb=8.0,
+        gguf="Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+        gguf_gb=2.33,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-8B",
@@ -89,6 +123,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=4096,
         num_layers=36,
         min_ram_gb=16.0,
+        gguf="Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+        gguf_gb=4.68,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="Qwen/Qwen3-14B",
@@ -96,6 +133,9 @@ REGISTRY: tuple[ModelSpec, ...] = (
         hidden_size=5120,
         num_layers=40,
         min_ram_gb=28.0,
+        gguf="Qwen/Qwen3-14B-GGUF/Qwen3-14B-Q4_K_M.gguf",
+        gguf_gb=8.38,
+        kv_dim=1024,
     ),
     ModelSpec(
         name="mistralai/Mistral-7B-Instruct-v0.3",
