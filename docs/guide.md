@@ -345,8 +345,9 @@ What changes compared with a developer setup:
   developer's agent at the printed endpoint and key.
 
 `--native` installs into `/opt/relaylm/{vllm,litellm}` and writes
-`/etc/relaylm/litellm.yml`, `/etc/relaylm/env` (mode 0600, holds the
-keys), and the `relaylm-vllm` and `relaylm-litellm` units. Services run
+`/etc/relaylm/litellm.yml`, `/etc/relaylm/env` and
+`/etc/relaylm/vllm.env` (mode 0600; the router's keys and the Hugging
+Face token), and the `relaylm-vllm` and `relaylm-litellm` units. Services run
 as the `relaylm` system user, with the model cache in
 `/var/lib/relaylm/hf`. It needs the NVIDIA driver already installed.
 Running setup again changes nothing unless the settings changed. Logs:

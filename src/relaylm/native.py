@@ -46,14 +46,15 @@ def preflight() -> None:
 
 
 def saved_env(name: str) -> str | None:
-    """A value from the env file of the last install, if any."""
-    path = ETC / "env"
-    if not path.exists():
-        return None
-    for line in path.read_text().splitlines():
-        key, _, value = line.partition("=")
-        if key == name:
-            return value
+    """A value from the env files of the last install, if any."""
+    # env: installs from before vLLM got its own file.
+    for path in (ETC / "vllm.env", ETC / "env"):
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key == name:
+                return value
     return None
 
 
@@ -84,7 +85,7 @@ Wants=network-online.target
 
 [Service]
 User={USER}
-EnvironmentFile={(ETC / "env").as_posix()}
+EnvironmentFile={(ETC / "vllm.env").as_posix()}
 Environment=HF_HOME={(HOME / "hf").as_posix()} CUDA_DEVICE_ORDER=PCI_BUS_ID
 ExecStart={exec_start}
 Restart=on-failure
@@ -202,8 +203,17 @@ def _ensure_user() -> None:
         )
 
 
+def _restarts(unit: str) -> int:
+    cmd = ["systemctl", "show", "-p", "NRestarts", "--value", unit]
+    out = subprocess.run(cmd, check=False, capture_output=True, text=True).stdout
+    return int(out.strip()) if out.strip().isdigit() else 0
+
+
 def _wait(url: str, unit: str, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
+    # Restart=on-failure never lets the unit reach "failed" (one start per
+    # RestartSec stays under the start limit), so a new restart means a crash.
+    restarts = _restarts(unit)
     while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=5) as resp:
@@ -212,6 +222,8 @@ def _wait(url: str, unit: str, timeout: float) -> bool:
         except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
             pass
         if subprocess.run(["systemctl", "is-failed", "--quiet", unit]).returncode == 0:
+            return False
+        if _restarts(unit) > restarts:
             return False
         time.sleep(5)
     return False
@@ -247,7 +259,12 @@ def install(
             f"`{shlex.join(exc.cmd)}` failed:\n{(exc.stderr or '').strip()}"
         ) from exc
 
-    env_changed = _write(ETC / "env", env_file(env), 0o600)
+    # vLLM only needs the Hugging Face token: a new cloud key must not
+    # restart it (minutes of model loading for the whole team).
+    vllm_env = {k: v for k, v in env.items() if k == "HF_TOKEN"}
+    router_env = {k: v for k, v in env.items() if k != "HF_TOKEN"}
+    vllm_env_changed = _write(ETC / "vllm.env", env_file(vllm_env), 0o600)
+    env_changed = _write(ETC / "env", env_file(router_env), 0o600)
     cfg_changed = _write(
         ETC / "litellm.yml", yaml.safe_dump(litellm_config, sort_keys=True), 0o644
     )
@@ -264,7 +281,7 @@ def install(
         _run(["systemctl", "daemon-reload"])
         _run(["systemctl", "enable", VLLM_UNIT, LITELLM_UNIT])
         restart = []
-        if vllm_changed or env_changed or new_vllm:
+        if vllm_changed or vllm_env_changed or new_vllm:
             restart.append(VLLM_UNIT)
         if litellm_changed or cfg_changed or env_changed or new_litellm:
             restart.append(LITELLM_UNIT)
