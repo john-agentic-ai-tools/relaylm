@@ -765,6 +765,12 @@ def setup(
         if team:
             typer.echo(
                 "On each developer's machine, point the agent at this URL and key."
+                "\nTry it: "
+                f"curl {endpoint}/chat/completions "
+                f'-H "Authorization: Bearer {master_key()}" '
+                '-H "Content-Type: application/json" '
+                f'-d \'{{"model": "{AUTO_MODEL}", '
+                '"messages": [{"role": "user", "content": "Hello"}]}\''
             )
         else:
             typer.echo(

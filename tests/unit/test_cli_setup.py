@@ -485,6 +485,7 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
     assert saved["mode"] == "team"
     assert saved["install"] == "container"
     assert saved["router"]["host"] == "0.0.0.0"
+    assert '/v1/chat/completions -H "Authorization: Bearer ' in result.output
 
 
 def _run_native(

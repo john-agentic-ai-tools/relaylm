@@ -51,6 +51,7 @@ def usable_free_vram_gb(hardware: HardwareProfile, tp: int = 1) -> float:
     free = hardware.gpu_vram_free_gb[:tp]
     return min(free) * tp if len(free) == tp else 0.0
 
+
 Backend = Literal["vllm", "llamacpp"]
 
 
