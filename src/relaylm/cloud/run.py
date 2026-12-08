@@ -1,17 +1,20 @@
-"""`relaylm cloud run`: one command, routed to the local stack for its lifetime.
+"""`relaylm cloud run` and `serve`: route an app's model calls per process.
 
-The variables live only in the child's environment and no file is written,
-so nothing RelayLM-specific can end up in what ships (FR-009).
+Targets: `local` (the local model answers), `bedrock` (forwarded to AWS with
+the developer's session, still through the proxy) and `direct` (no proxy, and
+any RelayLM setting removed: exactly production). The variables live only in
+the child's environment and no file is written (FR-009).
 """
 
 import os
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from relaylm.cloud.env import cloud_env
+from relaylm.cloud.env import cloud_env, strip_env
 from relaylm.cloud.proxy import Proxy
 
 
@@ -37,20 +40,52 @@ def router_ready(url: str) -> bool:
         return False
 
 
-def run(cmd: Sequence[str], config: Mapping[str, Any], *, openai: bool = False) -> int:
-    """Run `cmd` with its Bedrock calls answered locally; return its exit code.
+def make_proxy(config: Mapping[str, Any], target: str, port: int = 0) -> Proxy:
+    """The proxy for `local` or `bedrock`. RuntimeError when the target can't
+    work (router down, no AWS session); OSError when `port` is taken."""
+    if target == "bedrock":
+        from relaylm.cloud.forward import Forwarder
 
-    Raises RuntimeError when the stack isn't ready, FileNotFoundError when
-    `cmd` doesn't exist.
-    """
+        return Proxy(port=port, forwarder=Forwarder.from_env(strip_env(os.environ)))
     url, key = router_target(config)
     if not router_ready(url):
         raise RuntimeError(
             f"RelayLM's router is not answering at {url}. Run `relaylm setup` first."
         )
-    with Proxy(url, key) as port:
-        env = {**os.environ, **cloud_env(os.environ, port, openai=openai)}
+    return Proxy(url, key, port=port)
+
+
+def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
+    try:
+        return subprocess.run(list(cmd), env=dict(env), check=False).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def run(
+    cmd: Sequence[str],
+    config: Mapping[str, Any],
+    *,
+    target: str = "local",
+    openai: bool = False,
+) -> int:
+    """Run `cmd` on `target`; return its exit code.
+
+    Raises RuntimeError when the target isn't ready, FileNotFoundError when
+    `cmd` doesn't exist.
+    """
+    # Settings left in this shell by `cloud env` must not leak into any target.
+    base = strip_env(os.environ)
+    if target == "direct":
+        return _child(cmd, base)
+    with make_proxy(config, target) as port:
+        return _child(cmd, {**base, **cloud_env(base, port, openai=openai)})
+
+
+def serve(proxy: Proxy) -> None:
+    """Serve until interrupted (Ctrl-C)."""
+    with proxy:
         try:
-            return subprocess.run(list(cmd), env=env, check=False).returncode
+            threading.Event().wait()
         except KeyboardInterrupt:
-            return 130
+            pass

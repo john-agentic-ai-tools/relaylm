@@ -2,7 +2,13 @@ from pathlib import Path
 
 import pytest
 
-from relaylm.cloud.env import PLACEHOLDER, cloud_env
+from relaylm.cloud.env import (
+    PLACEHOLDER,
+    cloud_env,
+    render_env,
+    render_unset,
+    strip_env,
+)
 
 
 def test_endpoint_and_marker_always_set(tmp_path: Path) -> None:
@@ -89,3 +95,32 @@ def test_openai_is_opt_in(tmp_path: Path) -> None:
 def test_openai_keeps_an_existing_key(tmp_path: Path) -> None:
     env = cloud_env({"OPENAI_API_KEY": "sk-real"}, 1, home=tmp_path, openai=True)
     assert "OPENAI_API_KEY" not in env
+
+
+def test_strip_env_removes_only_relaylm_settings() -> None:
+    base = {
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://127.0.0.1:4100",
+        "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": "http://localhost:4100/anthropic",
+        "OPENAI_BASE_URL": "https://api.openai.com/v1",  # the developer's own
+        "ANTHROPIC_AWS_API_KEY": PLACEHOLDER,
+        "AWS_ACCESS_KEY_ID": PLACEHOLDER,
+        "AWS_PROFILE": "dev",
+        "RELAYLM_CLOUD": "1",
+    }
+    assert strip_env(base) == {
+        "OPENAI_BASE_URL": "https://api.openai.com/v1",
+        "AWS_PROFILE": "dev",
+    }
+
+
+def test_render_bash_and_powershell() -> None:
+    vars = {"A": "x", "B": "it's"}
+    assert render_env(vars, "bash") == "export A='x'\nexport B='it'\"'\"'s'\n"
+    assert render_env(vars, "powershell") == "$env:A = 'x'\n$env:B = 'it''s'\n"
+
+
+def test_render_unset() -> None:
+    assert render_unset(["A"], "bash") == "unset A\n"
+    assert render_unset(["A"], "powershell") == (
+        "Remove-Item Env:A -ErrorAction SilentlyContinue\n"
+    )

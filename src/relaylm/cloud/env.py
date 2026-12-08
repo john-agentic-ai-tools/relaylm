@@ -69,3 +69,48 @@ def cloud_env(
             # botocore reads only AWS_DEFAULT_REGION; apps often read AWS_REGION.
             env["AWS_REGION"] = env["AWS_DEFAULT_REGION"] = DEFAULT_REGION
     return env
+
+
+_ENDPOINTS = (
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "OPENAI_BASE_URL",
+)
+_LOOPBACK_URL = ("http://127.", "http://localhost", "http://[::1]")
+
+
+def relaylm_vars(base: Mapping[str, str]) -> list[str]:
+    """Names in `base` that RelayLM set: loopback endpoints, placeholders, marker."""
+    return [
+        name
+        for name, value in base.items()
+        if name == MARKER
+        or value.startswith(PLACEHOLDER)
+        or (name in _ENDPOINTS and value.startswith(_LOOPBACK_URL))
+    ]
+
+
+def strip_env(base: Mapping[str, str]) -> dict[str, str]:
+    """`base` without RelayLM's settings: exactly what production would see."""
+    drop = set(relaylm_vars(base))
+    return {k: v for k, v in base.items() if k not in drop}
+
+
+def _quote(value: str, shell: str) -> str:
+    if shell == "powershell":
+        return "'" + value.replace("'", "''") + "'"
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def render_env(variables: Mapping[str, str], shell: str) -> str:
+    if shell == "powershell":
+        return "".join(f"$env:{k} = {_quote(v, shell)}\n" for k, v in variables.items())
+    return "".join(f"export {k}={_quote(v, shell)}\n" for k, v in variables.items())
+
+
+def render_unset(names: list[str], shell: str) -> str:
+    if shell == "powershell":
+        return "".join(
+            f"Remove-Item Env:{n} -ErrorAction SilentlyContinue\n" for n in names
+        )
+    return "".join(f"unset {n}\n" for n in names)

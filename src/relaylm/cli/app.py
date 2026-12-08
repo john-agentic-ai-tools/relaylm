@@ -1030,6 +1030,23 @@ app.add_typer(cloud_app, name="cloud")
 
 class CloudTarget(StrEnum):
     local = "local"
+    bedrock = "bedrock"
+    direct = "direct"
+
+
+class Shell(StrEnum):
+    bash = "bash"
+    powershell = "powershell"
+
+
+_TARGET_HELP = (
+    "local: the local model answers. bedrock: forwarded to AWS with your "
+    "session, still logged. direct: RelayLM out of the path, as in production."
+)
+_OPENAI_HELP = (
+    "Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
+    "Bedrock's OpenAI-compatible API."
+)
 
 
 @cloud_app.command(
@@ -1039,16 +1056,11 @@ class CloudTarget(StrEnum):
 def cloud_run(
     cmd: list[str] = typer.Argument(..., help="The command to run, after `--`."),
     target: CloudTarget = typer.Option(
-        CloudTarget.local, "--target", help="Where the command's model calls go."
+        CloudTarget.local, "--target", help=_TARGET_HELP
     ),
-    openai: bool = typer.Option(
-        False,
-        "--openai",
-        help="Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
-        "Bedrock's OpenAI-compatible API.",
-    ),
+    openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
 ) -> None:
-    """Run a command with its Bedrock calls answered by the local model.
+    """Run a command with its model calls routed to the chosen target.
 
     Example: relaylm cloud run --target local -- pytest -q
     """
@@ -1056,7 +1068,7 @@ def cloud_run(
     from relaylm.config.loader import load_config
 
     try:
-        code = run(cmd, load_config(), openai=openai)
+        code = run(cmd, load_config(), target=target.value, openai=openai)
     except RuntimeError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1064,6 +1076,84 @@ def cloud_run(
         typer.echo(f"Error: command not found: {cmd[0]}", err=True)
         raise typer.Exit(code=127) from exc
     raise typer.Exit(code=code)
+
+
+_SERVE_PORT = 4100
+
+
+@cloud_app.command("serve")
+def cloud_serve(
+    target: CloudTarget = typer.Option(
+        CloudTarget.local, "--target", help=_TARGET_HELP
+    ),
+    port: int = typer.Option(_SERVE_PORT, "--port", help="Loopback port to listen on."),
+) -> None:
+    """Serve the local cloud stack in the foreground, for test runners that
+    `relaylm cloud run` can't wrap (an IDE's test panel)."""
+    from relaylm.cloud.run import make_proxy, serve
+    from relaylm.config.loader import load_config
+
+    if target == CloudTarget.direct:
+        typer.echo("Error: --target direct needs no server.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        proxy = make_proxy(load_config(), target.value, port)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        typer.echo(
+            f"Error: port {port} is in use ({exc}). Pick another with --port.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    hint = (
+        f"relaylm cloud env --port {port} | Invoke-Expression"
+        if os.name == "nt"
+        else f'eval "$(relaylm cloud env --port {port})"'
+    )
+    typer.echo(
+        f"Serving on http://127.0.0.1:{port} (target: {target.value}). "
+        f"In the shell that runs your tests: {hint}\nPress Ctrl-C to stop."
+    )
+    serve(proxy)
+
+
+@cloud_app.command("env")
+def cloud_env_cmd(
+    port: int = typer.Option(
+        _SERVE_PORT, "--port", help="The port `cloud serve` uses."
+    ),
+    shell: Shell = typer.Option(
+        Shell.powershell if os.name == "nt" else Shell.bash, "--shell"
+    ),
+    openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
+    unset: bool = typer.Option(
+        False, "--unset", help="Print the lines that remove RelayLM's settings."
+    ),
+) -> None:
+    """Print the variables that route a shell to `relaylm cloud serve`.
+
+    The target is chosen by `cloud serve --target`, not here.
+    """
+    from relaylm.cloud.env import (
+        cloud_env,
+        relaylm_vars,
+        render_env,
+        render_unset,
+        strip_env,
+    )
+
+    if unset:
+        typer.echo(render_unset(relaylm_vars(os.environ), shell.value), nl=False)
+        return
+    variables = cloud_env(strip_env(os.environ), port, openai=openai)
+    typer.echo(render_env(variables, shell.value), nl=False)
+    typer.echo(
+        "Keep these lines out of committed files (.env, CI config, Dockerfiles): "
+        "`relaylm cloud check` finds them.",
+        err=True,
+    )
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from urllib.parse import unquote
 from relaylm.cloud import converse
 from relaylm.cloud.env import LOOPBACK
 from relaylm.cloud.errors import BedrockError, from_upstream, validation
+from relaylm.cloud.forward import Forwarder
 
 _ROUTE = re.compile(r"^/model/(?P<model>[^/]+)/(?P<op>[a-z-]+)$")
 # Long generations queue behind other test workers on one local GPU.
@@ -28,6 +29,8 @@ DEFAULT_TIMEOUT = 600.0
 # already speaks both, so these are forwarded rather than translated.
 _FORWARDED = {"/anthropic/v1/": "anthropic", "/openai/v1/": "openai"}
 _PASS_HEADERS = {"anthropic-version", "anthropic-beta", "accept"}
+# The server writes these itself for the reply it sends back.
+_HOP = {"content-length", "transfer-encoding", "connection", "date", "server"}
 
 
 class Proxy:
@@ -35,15 +38,19 @@ class Proxy:
 
     def __init__(
         self,
-        router_url: str,
-        key: str,
+        router_url: str = "",
+        key: str = "",
         *,
         port: int = 0,
         timeout: float = DEFAULT_TIMEOUT,
+        forwarder: Forwarder | None = None,
     ) -> None:
+        """Answers locally through the router, or, given a `forwarder`, sends
+        every call to Bedrock instead. OSError when `port` is taken."""
         self.router_url = router_url.rstrip("/")
         self.key = key
         self.timeout = timeout
+        self.forwarder = forwarder
         self.server = ThreadingHTTPServer((LOOPBACK, port), _handler(self))
         self.server.daemon_threads = True
 
@@ -145,6 +152,16 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _bedrock(self, method: str) -> None:
+            fwd = proxy.forwarder
+            assert fwd is not None
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            status, body, headers = fwd.send(
+                method, self.path, raw, dict(self.headers.items())
+            )
+            kept = {k: v for k, v in headers.items() if k.lower() not in _HOP}
+            self._send(status, body, kept)
+
         def _forward(self, method: str) -> bool:
             """Handle a Messages or OpenAI path; False when it is neither."""
             path = self.path.split("?", 1)[0]
@@ -185,7 +202,9 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             )
 
         def do_GET(self) -> None:
-            if not self._forward("GET"):
+            if proxy.forwarder:
+                self._bedrock("GET")
+            elif not self._forward("GET"):
                 err = BedrockError(
                     404,
                     "UnknownOperationException",
@@ -194,6 +213,9 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                 self._send(err.status, err.body(), err.headers())
 
         def do_POST(self) -> None:
+            if proxy.forwarder:
+                self._bedrock("POST")
+                return
             if self._forward("POST"):
                 return
             length = int(self.headers.get("Content-Length") or 0)

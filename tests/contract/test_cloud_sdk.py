@@ -293,3 +293,47 @@ def test_openai_route_reaches_the_local_model(
     assert sent["auth"] == "Bearer sk-master"
     assert sent["body"]["model"] == "local"
     assert _openai(mantle_env, "/models")["data"] == [{"id": "local"}]
+
+
+def test_bedrock_target_forwards_resigned_and_returns_bedrocks_reply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from relaylm.cloud.forward import Forwarder
+    from tests.unit.test_cloud_forward import StubBedrock
+
+    for name in list(os.environ):
+        if name.startswith(("AWS_", "ANTHROPIC_")):
+            monkeypatch.delenv(name)
+    # The developer's real (here: static) credentials.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")  # what botocore reads
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    aws = StubBedrock()
+    aws.body = json.dumps(
+        {
+            "output": {"message": {"role": "assistant", "content": [{"text": "real"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+            "metrics": {"latencyMs": 99},
+        }
+    ).encode()
+    fwd = Forwarder.from_env(dict(os.environ))
+    fwd.hosts = {"bedrock": aws.url, "bedrock-mantle": aws.url}
+    try:
+        with Proxy(forwarder=fwd) as port:
+            env = cloud_env(dict(os.environ), port, home=tmp_path)
+            assert "AWS_ACCESS_KEY_ID" not in env  # real credentials kept
+            for name, value in env.items():
+                monkeypatch.setenv(name, value)
+            resp = boto3.client("bedrock-runtime").converse(
+                modelId="deepseek.v3.2",
+                messages=[{"role": "user", "content": [{"text": "hi"}]}],
+            )
+    finally:
+        aws.server.shutdown()
+    assert resp["output"]["message"]["content"] == [{"text": "real"}]
+    assert resp["metrics"]["latencyMs"] == 99  # Bedrock's own reply, untouched
+    seen = aws.seen[0]
+    assert seen["path"] == "/model/deepseek.v3.2/converse"
+    assert "/us-east-1/bedrock/aws4_request" in seen["headers"]["authorization"]
