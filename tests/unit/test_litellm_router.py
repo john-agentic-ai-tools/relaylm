@@ -296,6 +296,18 @@ class TestTeam:
         cfg = litellm.build_litellm_config("m", {}, ["local"])
         assert "request_timeout" not in cfg["litellm_settings"]
 
+    @pytest.mark.parametrize(
+        ("bind", "host"),
+        [
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "127.0.0.1"),
+            ("10.0.0.5", "10.0.0.5"),
+            ("::1", "[::1]"),
+        ],
+    )
+    def test_local_host(self, bind: str, host: str) -> None:
+        assert litellm.local_host(bind) == host
+
     @pytest.mark.parametrize(("cores", "workers"), [(2, 1), (16, 4), (128, 8)])
     def test_num_workers(self, cores: int, workers: int) -> None:
         assert litellm.num_workers(cores) == workers

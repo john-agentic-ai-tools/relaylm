@@ -100,7 +100,9 @@ def num_workers(cpu_cores: int) -> int:
 
 def local_host(bind: str) -> str:
     """Where this machine reaches a server listening on `bind`."""
-    return LOOPBACK if bind in ("0.0.0.0", "::", LOOPBACK) else bind
+    if bind in ("0.0.0.0", "::", LOOPBACK):
+        return LOOPBACK
+    return f"[{bind}]" if ":" in bind else bind  # IPv6 needs brackets in a URL
 
 
 def build_litellm_config(

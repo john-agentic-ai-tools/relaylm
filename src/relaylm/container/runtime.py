@@ -71,7 +71,8 @@ def run_container(
         for host_port, container_port in ports.items():
             # Loopback by default: vLLM has no auth, so never expose it to
             # the LAN. Only team mode's LiteLLM (master key) passes another host.
-            cmd.extend(["-p", f"{host}:{host_port}:{container_port}"])
+            h = f"[{host}]" if ":" in host else host  # IPv6, as Docker wants
+            cmd.extend(["-p", f"{h}:{host_port}:{container_port}"])
     if volumes:
         for v in volumes:
             cmd.extend(["-v", v])

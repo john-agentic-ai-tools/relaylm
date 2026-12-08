@@ -9,7 +9,7 @@ from relaylm import native
 def test_vllm_stays_on_loopback_and_litellm_on_bind() -> None:
     v = native.vllm_unit(["--model", "Qwen/Qwen3-32B"], 8000)
     assert "--host 127.0.0.1 --port 8000" in v
-    assert "EnvironmentFile=/etc/relaylm/env" in v
+    assert "EnvironmentFile=/etc/relaylm/vllm.env" in v
     lt = native.litellm_unit("0.0.0.0", 4000, 4)
     assert "--host 0.0.0.0 --port 4000 --num_workers 4" in lt
     assert "Requires=relaylm-vllm.service" in lt
@@ -36,7 +36,12 @@ def test_preflight_requires_root() -> None:
             native.preflight()
 
 
-def _install(tmp_path: Path, run: MagicMock, installed: str | None) -> None:
+def _install(
+    tmp_path: Path,
+    run: MagicMock,
+    installed: str | None,
+    env: dict[str, str] | None = None,
+) -> None:
     with (
         patch.object(native, "_ensure_user"),
         patch.object(native, "_installed", return_value=installed),
@@ -49,7 +54,7 @@ def _install(tmp_path: Path, run: MagicMock, installed: str | None) -> None:
         native.install(
             ["--model", "m"],
             {"model_list": []},
-            {"LITELLM_MASTER_KEY": "sk-x"},
+            env or {"LITELLM_MASTER_KEY": "sk-x"},
             bind="0.0.0.0",
             router_port=4000,
             vllm_port=8000,
@@ -83,3 +88,27 @@ def test_saved_env_reads_last_install(tmp_path: Path) -> None:
         assert native.saved_env("HF_TOKEN") is None
         (tmp_path / "env").write_text("A=1\nHF_TOKEN=hf_x=y\n")
         assert native.saved_env("HF_TOKEN") == "hf_x=y"
+
+
+def test_new_cloud_key_restarts_only_litellm(tmp_path: Path) -> None:
+    env = {"LITELLM_MASTER_KEY": "sk-x", "HF_TOKEN": "hf_x"}
+    _install(tmp_path, MagicMock(), installed=None, env=env)
+    assert (tmp_path / "etc" / "vllm.env").read_text() == "HF_TOKEN=hf_x\n"
+    assert "HF_TOKEN" not in (tmp_path / "etc" / "env").read_text()
+
+    again = MagicMock()
+    env = {**env, "OPENAI_API_KEY": "sk-o"}
+    _install(tmp_path, again, installed=native.LITELLM_VERSION, env=env)
+    assert ["systemctl", "restart", "relaylm-litellm"] in _cmds(again)
+
+
+def test_wait_stops_when_unit_restarts() -> None:
+    restarts = iter([0, 1])
+    with (
+        patch.object(native.urllib.request, "urlopen", side_effect=OSError),
+        patch.object(native, "_restarts", side_effect=lambda _u: next(restarts)),
+        patch.object(native.subprocess, "run", return_value=MagicMock(returncode=1)),
+        patch.object(native.time, "sleep") as sleep,
+    ):
+        assert native._wait("http://127.0.0.1:8000/v1/models", "u", 5) is False
+    sleep.assert_not_called()

@@ -335,3 +335,7 @@ def test_run_container_binds_given_host() -> None:
         runtime.run_container("docker", "img", ports={4000: 4000}, host="0.0.0.0")
     cmd = run.call_args.args[0]
     assert cmd[cmd.index("-p") + 1] == "0.0.0.0:4000:4000"
+    with patch("subprocess.run", return_value=completed) as run:
+        runtime.run_container("docker", "img", ports={4000: 4000}, host="::1")
+    cmd = run.call_args.args[0]
+    assert cmd[cmd.index("-p") + 1] == "[::1]:4000:4000"
