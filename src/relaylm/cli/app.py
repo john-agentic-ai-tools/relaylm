@@ -1041,6 +1041,12 @@ def cloud_run(
     target: CloudTarget = typer.Option(
         CloudTarget.local, "--target", help="Where the command's model calls go."
     ),
+    openai: bool = typer.Option(
+        False,
+        "--openai",
+        help="Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
+        "Bedrock's OpenAI-compatible API.",
+    ),
 ) -> None:
     """Run a command with its Bedrock calls answered by the local model.
 
@@ -1050,7 +1056,7 @@ def cloud_run(
     from relaylm.config.loader import load_config
 
     try:
-        code = run(cmd, load_config())
+        code = run(cmd, load_config(), openai=openai)
     except RuntimeError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc

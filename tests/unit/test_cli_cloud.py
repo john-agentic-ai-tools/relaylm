@@ -61,3 +61,18 @@ def test_unknown_command_exits_127() -> None:
 def test_unsupported_target_is_rejected() -> None:
     result = runner.invoke(app, ["cloud", "run", "--target", "moon", "--", *CHILD])
     assert result.exit_code == 2
+
+
+def test_openai_flag_routes_the_openai_sdk_too() -> None:
+    _litellm_config()
+    child = [
+        sys.executable,
+        "-c",
+        "import os, sys; "
+        "url = os.environ.get('OPENAI_BASE_URL', ''); "
+        "sys.exit(4 if url.endswith('/openai/v1') else 9)",
+    ]
+    with patch("relaylm.cloud.run.router_ready", return_value=True):
+        plain = runner.invoke(app, ["cloud", "run", "--", *child])
+        routed = runner.invoke(app, ["cloud", "run", "--openai", "--", *child])
+    assert (plain.exit_code, routed.exit_code) == (9, 4)

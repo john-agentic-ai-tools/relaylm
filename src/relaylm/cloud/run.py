@@ -37,7 +37,7 @@ def router_ready(url: str) -> bool:
         return False
 
 
-def run(cmd: Sequence[str], config: Mapping[str, Any]) -> int:
+def run(cmd: Sequence[str], config: Mapping[str, Any], *, openai: bool = False) -> int:
     """Run `cmd` with its Bedrock calls answered locally; return its exit code.
 
     Raises RuntimeError when the stack isn't ready, FileNotFoundError when
@@ -49,7 +49,7 @@ def run(cmd: Sequence[str], config: Mapping[str, Any]) -> int:
             f"RelayLM's router is not answering at {url}. Run `relaylm setup` first."
         )
     with Proxy(url, key) as port:
-        env = {**os.environ, **cloud_env(os.environ, port)}
+        env = {**os.environ, **cloud_env(os.environ, port, openai=openai)}
         try:
             return subprocess.run(list(cmd), env=env, check=False).returncode
         except KeyboardInterrupt:

@@ -64,3 +64,28 @@ def test_region_kept(var: str, tmp_path: Path) -> None:
 def test_bearer_token_is_never_set(tmp_path: Path) -> None:
     # botocore switches bedrock-runtime to Bearer auth when it sees one.
     assert "AWS_BEARER_TOKEN_BEDROCK" not in cloud_env({}, 1, home=tmp_path)
+
+
+def test_mantle_is_routed_with_a_placeholder_api_key(tmp_path: Path) -> None:
+    env = cloud_env({"AWS_PROFILE": "dev"}, 4321, home=tmp_path)
+    assert env["ANTHROPIC_BEDROCK_MANTLE_BASE_URL"] == "http://127.0.0.1:4321/anthropic"
+    # API-key mode: the Mantle client never resolves (possibly expired) SSO.
+    assert env["ANTHROPIC_AWS_API_KEY"] == PLACEHOLDER
+
+
+def test_developers_bearer_token_wins_for_mantle(tmp_path: Path) -> None:
+    # It takes precedence over ANTHROPIC_AWS_API_KEY in the Mantle client.
+    env = cloud_env({"AWS_BEARER_TOKEN_BEDROCK": "tok"}, 1, home=tmp_path)
+    assert "ANTHROPIC_AWS_API_KEY" not in env
+
+
+def test_openai_is_opt_in(tmp_path: Path) -> None:
+    assert "OPENAI_BASE_URL" not in cloud_env({}, 1, home=tmp_path)
+    env = cloud_env({}, 4321, home=tmp_path, openai=True)
+    assert env["OPENAI_BASE_URL"] == "http://127.0.0.1:4321/openai/v1"
+    assert env["OPENAI_API_KEY"] == PLACEHOLDER
+
+
+def test_openai_keeps_an_existing_key(tmp_path: Path) -> None:
+    env = cloud_env({"OPENAI_API_KEY": "sk-real"}, 1, home=tmp_path, openai=True)
+    assert "OPENAI_API_KEY" not in env

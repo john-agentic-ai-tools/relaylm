@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
 from typing import Any
@@ -23,6 +24,10 @@ from relaylm.cloud.errors import BedrockError, from_upstream, validation
 _ROUTE = re.compile(r"^/model/(?P<model>[^/]+)/(?P<op>[a-z-]+)$")
 # Long generations queue behind other test workers on one local GPU.
 DEFAULT_TIMEOUT = 600.0
+# Mantle's Anthropic Messages API and its OpenAI-compatible API: the router
+# already speaks both, so these are forwarded rather than translated.
+_FORWARDED = {"/anthropic/v1/": "anthropic", "/openai/v1/": "openai"}
+_PASS_HEADERS = {"anthropic-version", "anthropic-beta", "accept"}
 
 
 class Proxy:
@@ -69,6 +74,37 @@ class Proxy:
         latency = int((time.monotonic() - started) * 1000)
         return converse.from_openai(completion, latency, structured).body
 
+    def forward(
+        self, method: str, path: str, raw: bytes, headers: Mapping[str, str]
+    ) -> tuple[int, bytes, str] | None:
+        """Pass a Messages or OpenAI call to the router as `local`.
+
+        Returns (status, body, content type), router errors included as they
+        are, or None when the router can't be reached.
+        """
+        data = None
+        if raw:
+            body = json.loads(raw)
+            if isinstance(body, dict) and "model" in body:
+                body["model"] = converse.LOCAL_MODEL  # every model id is the local one
+            data = json.dumps(body).encode()
+        send = {"Authorization": f"Bearer {self.key}"}  # never the app's own key
+        if data is not None:
+            send["Content-Type"] = "application/json"
+        send.update({k: v for k, v in headers.items() if k.lower() in _PASS_HEADERS})
+        req = urllib.request.Request(
+            f"{self.router_url}{path}", data=data, headers=send, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                ctype = resp.headers.get("Content-Type", "application/json")
+                return resp.status, resp.read(), ctype
+        except urllib.error.HTTPError as exc:
+            ctype = exc.headers.get("Content-Type", "application/json")
+            return exc.code, exc.read(), ctype
+        except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
+            return None
+
     def _chat(self, request: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
             f"{self.router_url}/v1/chat/completions",
@@ -109,7 +145,57 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _forward(self, method: str) -> bool:
+            """Handle a Messages or OpenAI path; False when it is neither."""
+            path = self.path.split("?", 1)[0]
+            api = next((a for p, a in _FORWARDED.items() if path.startswith(p)), None)
+            if api is None:
+                return False
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            router_path = "/v1/" + path.split("/v1/", 1)[1]
+            try:
+                result = proxy.forward(
+                    method, router_path, raw, dict(self.headers.items())
+                )
+            except ValueError:
+                self._api_error(api, 400, "The request body is not valid JSON.")
+                return True
+            if result is None:
+                self._api_error(
+                    api,
+                    503,
+                    "RelayLM's router is not reachable. Is `relaylm setup` running?",
+                )
+            else:
+                status, body, ctype = result
+                self._send(status, body, {"Content-Type": ctype})
+            return True
+
+        def _api_error(self, api: str, status: int, message: str) -> None:
+            if api == "anthropic":
+                kind = "api_error" if status >= 500 else "invalid_request_error"
+                obj: dict[str, Any] = {
+                    "type": "error",
+                    "error": {"type": kind, "message": message},
+                }
+            else:
+                obj = {"error": {"message": message, "type": "api_error", "code": None}}
+            self._send(
+                status, json.dumps(obj).encode(), {"Content-Type": "application/json"}
+            )
+
+        def do_GET(self) -> None:
+            if not self._forward("GET"):
+                err = BedrockError(
+                    404,
+                    "UnknownOperationException",
+                    f"{self.path} is not served by the RelayLM local stack.",
+                )
+                self._send(err.status, err.body(), err.headers())
+
         def do_POST(self) -> None:
+            if self._forward("POST"):
+                return
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length)
             try:

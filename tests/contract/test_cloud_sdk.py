@@ -7,6 +7,7 @@ with a canned chat completion, so no model or container is needed.
 import json
 import os
 import threading
+import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,8 @@ from botocore.exceptions import ClientError  # noqa: E402
 
 from relaylm.cloud.env import cloud_env  # noqa: E402
 from relaylm.cloud.proxy import Proxy  # noqa: E402
+
+anthropic = pytest.importorskip("anthropic")
 
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}}
 
@@ -37,6 +40,16 @@ class StubRouter:
             ],
             "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
         }
+        self.messages_reply: dict[str, Any] = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "local",
+            "content": [{"type": "text", "text": '{"answer": "ok"}'}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 7, "output_tokens": 2},
+        }
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -52,18 +65,28 @@ class StubRouter:
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
-                self._send(200, "I'm alive!")
+                if self.path == "/v1/models":
+                    stub.requests.append({"path": self.path, "auth": self._auth()})
+                    self._send(200, {"object": "list", "data": [{"id": "local"}]})
+                else:
+                    self._send(200, "I'm alive!")
+
+            def _auth(self) -> str | None:
+                return self.headers.get("Authorization")
 
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length") or 0)
                 stub.requests.append(
                     {
                         "path": self.path,
-                        "auth": self.headers.get("Authorization"),
+                        "auth": self._auth(),
+                        "x-api-key": self.headers.get("x-api-key"),
+                        "anthropic-version": self.headers.get("anthropic-version"),
                         "body": json.loads(self.rfile.read(n)),
                     }
                 )
-                self._send(stub.status, stub.reply)
+                messages = self.path == "/v1/messages"
+                self._send(stub.status, stub.messages_reply if messages else stub.reply)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -169,3 +192,104 @@ def test_router_down_is_service_unavailable(client: Any, router: StubRouter) -> 
     with pytest.raises(ClientError) as err:
         _converse(client)
     assert err.value.response["Error"]["Code"] == "ServiceUnavailableException"
+
+
+@pytest.fixture
+def mantle_env(
+    router: StubRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[int]:
+    """A developer with an SSO profile that has expired (it doesn't exist)."""
+    for name in list(os.environ):
+        if name.startswith(("AWS_", "ANTHROPIC_", "OPENAI_")):
+            monkeypatch.delenv(name)
+    base = {"AWS_PROFILE": "expired-sso"}
+    monkeypatch.setenv("AWS_PROFILE", "expired-sso")
+    with Proxy(router.url, key="sk-master") as port:
+        for name, value in cloud_env(base, port, home=tmp_path, openai=True).items():
+            monkeypatch.setenv(name, value)
+        yield port
+
+
+def test_mantle_messages_reach_the_local_model(
+    mantle_env: int, router: StubRouter
+) -> None:
+    # As d3-forge-evaluate builds it: only the region in code.
+    client = anthropic.AnthropicBedrockMantle(aws_region="us-east-1", max_retries=0)
+    fmt = {"format": {"type": "json_schema", "schema": SCHEMA}}
+    reply = client.messages.create(
+        model="anthropic.claude-sonnet-5-5",
+        max_tokens=100,
+        system="JSON only.",
+        messages=[{"role": "user", "content": "Say ok"}],
+        output_config=fmt,
+    )
+    assert reply.content[0].text == '{"answer": "ok"}'
+    assert (reply.usage.input_tokens, reply.usage.output_tokens) == (7, 2)
+    sent = router.requests[0]
+    assert sent["path"] == "/v1/messages"
+    assert sent["auth"] == "Bearer sk-master"  # the placeholder never reaches it
+    assert sent["x-api-key"] is None
+    assert sent["anthropic-version"]
+    assert sent["body"]["model"] == "local"
+    assert sent["body"]["output_config"] == fmt
+
+
+def test_mantle_router_down_is_an_api_error(
+    mantle_env: int, router: StubRouter
+) -> None:
+    router.server.shutdown()
+    router.server.server_close()
+    client = anthropic.AnthropicBedrockMantle(aws_region="us-east-1", max_retries=0)
+    with pytest.raises(anthropic.APIStatusError) as err:
+        client.messages.create(
+            model="anthropic.claude-sonnet-5-5",
+            max_tokens=10,
+            messages=[{"role": "user", "content": "x"}],
+        )
+    assert err.value.status_code == 503
+    assert "router" in str(err.value)
+
+
+def test_router_errors_on_mantle_pass_through(
+    mantle_env: int, router: StubRouter
+) -> None:
+    router.status = 400
+    router.messages_reply = {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "bad thing"},
+    }
+    client = anthropic.AnthropicBedrockMantle(aws_region="us-east-1", max_retries=0)
+    with pytest.raises(anthropic.BadRequestError) as err:
+        client.messages.create(
+            model="m", max_tokens=10, messages=[{"role": "user", "content": "x"}]
+        )
+    assert "bad thing" in str(err.value)
+
+
+def _openai(port: int, path: str, body: dict[str, Any] | None = None) -> Any:
+    req = urllib.request.Request(
+        f"{os.environ['OPENAI_BASE_URL']}{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def test_openai_route_reaches_the_local_model(
+    mantle_env: int, router: StubRouter
+) -> None:
+    body = {
+        "model": "openai.gpt-oss-120b-1:0",
+        "messages": [{"role": "user", "content": "x"}],
+    }
+    reply = _openai(mantle_env, "/chat/completions", body)
+    assert reply["choices"][0]["message"]["content"] == '{"answer": "ok"}'
+    sent = router.requests[0]
+    assert sent["path"] == "/v1/chat/completions"
+    assert sent["auth"] == "Bearer sk-master"
+    assert sent["body"]["model"] == "local"
+    assert _openai(mantle_env, "/models")["data"] == [{"id": "local"}]

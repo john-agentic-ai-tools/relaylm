@@ -37,13 +37,31 @@ def _has_aws_setup(base: Mapping[str, str], home: Path) -> bool:
 
 
 def cloud_env(
-    base: Mapping[str, str], port: int, *, home: Path | None = None
+    base: Mapping[str, str],
+    port: int,
+    *,
+    home: Path | None = None,
+    openai: bool = False,
 ) -> dict[str, str]:
-    """Variables to add to `base` for a process routed to the proxy on `port`."""
+    """Variables to add to `base` for a process routed to the proxy on `port`.
+
+    `openai` also routes the OpenAI SDK; it is opt-in, so an app's real
+    OpenAI use isn't sent to the local model unasked.
+    """
+    url = f"http://{LOOPBACK}:{port}"
     env = {
-        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": f"http://{LOOPBACK}:{port}",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": url,
+        "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": f"{url}/anthropic",
         MARKER: "1",
     }
+    if not base.get("AWS_BEARER_TOKEN_BEDROCK"):
+        # API-key mode, so the Mantle client never resolves (maybe expired)
+        # SSO credentials. A developer's bearer token wins in that client.
+        env["ANTHROPIC_AWS_API_KEY"] = PLACEHOLDER
+    if openai:
+        env["OPENAI_BASE_URL"] = f"{url}/openai/v1"
+        if not base.get("OPENAI_API_KEY"):
+            env["OPENAI_API_KEY"] = PLACEHOLDER  # the SDK refuses to start without one
     if not _has_aws_setup(base, home or Path.home()):
         env["AWS_ACCESS_KEY_ID"] = PLACEHOLDER
         env["AWS_SECRET_ACCESS_KEY"] = PLACEHOLDER
