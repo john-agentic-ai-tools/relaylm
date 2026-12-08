@@ -198,3 +198,33 @@ class TestAwqOnVllm:
     def test_llamacpp_never_picks_awq(self) -> None:
         chosen = select_model(self._card(22.0), backend="llamacpp")
         assert chosen is not None and chosen.quant is None
+
+
+class TestTeamSelection:
+    @staticmethod
+    def _gpus(free: list[float], total: float = 80.0) -> HardwareProfile:
+        return HardwareProfile(
+            ram_gb=512.0,
+            cpu_cores=64,
+            has_nvidia_gpu=True,
+            gpu_vram_gb=[total] * len(free),
+            gpu_vram_free_gb=free,
+            gpu_compute_cap=9.0,
+        )
+
+    def test_tp_is_largest_power_of_two(self) -> None:
+        from relaylm.models.selector import tensor_parallel_size
+
+        tps = [tensor_parallel_size(self._gpus([80.0] * n)) for n in (1, 3, 4, 12)]
+        assert tps == [1, 2, 4, 8]
+
+    def test_four_big_gpus_pick_32b_fp16(self) -> None:
+        hw = self._gpus([79.0] * 4)
+        chosen = select_model(hw, tp=4, min_context=32768)
+        assert chosen is not None and chosen.name == "Qwen/Qwen3-32B"
+
+    def test_fullest_gpu_limits_tp_budget(self) -> None:
+        # 2 × 20 GB would fit 32B AWQ; one GPU at 5 GB free makes it 2 × 5.
+        assert select_model(self._gpus([20.0, 20.0], 24.0), tp=2) is not None
+        small = select_model(self._gpus([20.0, 5.0], 24.0), tp=2)
+        assert small is not None and small.params_b < 32

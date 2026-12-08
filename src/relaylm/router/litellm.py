@@ -89,6 +89,18 @@ CONFIG_FILE = CONFIG_DIR / "router" / "litellm.yml"
 # Distinct value: VLLMManager.reconcile removes every relaylm.managed=true.
 _ROLE = "router"
 _MASTER_KEY_SERVICE = "relaylm-router"
+CONTAINER_API_BASE = f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1"
+LOOPBACK = "127.0.0.1"
+
+
+def num_workers(cpu_cores: int) -> int:
+    """LiteLLM proxy workers: the proxy is light, leave CPU for tokenization."""
+    return max(1, min(8, cpu_cores // 4))
+
+
+def local_host(bind: str) -> str:
+    """Where this machine reaches a server listening on `bind`."""
+    return LOOPBACK if bind in ("0.0.0.0", "::", LOOPBACK) else bind
 
 
 def build_litellm_config(
@@ -97,6 +109,9 @@ def build_litellm_config(
     order: list[str],
     keywords: list[str] | None = None,
     context_tokens: int | None = None,
+    *,
+    api_base: str = CONTAINER_API_BASE,
+    team: bool = False,
 ) -> dict[str, Any]:
     """LiteLLM proxy config. `providers` holds only those with a usable key.
 
@@ -107,7 +122,7 @@ def build_litellm_config(
     local: dict[str, Any] = {
         "litellm_params": {
             "model": f"hosted_vllm/{local_model}",
-            "api_base": f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",
+            "api_base": api_base,
         },
     }
     if context_tokens:
@@ -160,15 +175,21 @@ def build_litellm_config(
             },
         }
     )
+    litellm_settings: dict[str, Any] = {
+        # Claude Code's /v1/messages would otherwise reach "openai" providers
+        # via the Responses API, which OpenAI-compatible hosts (OpenRouter,
+        # vLLM-style servers) may lack; chat completions works everywhere.
+        "use_chat_completions_url_for_anthropic_messages": True,
+    }
+    if team:
+        # Long generations wait behind a full batch on a shared server.
+        litellm_settings["request_timeout"] = 600
     return {
         "model_list": model_list,
         **({"router_settings": router_settings} if router_settings else {}),
         # The router spends cloud credits, so other local users need the key.
         "general_settings": {"master_key": "os.environ/LITELLM_MASTER_KEY"},
-        # Claude Code's /v1/messages would otherwise reach "openai" providers
-        # via the Responses API, which OpenAI-compatible hosts (OpenRouter,
-        # vLLM-style servers) may lack; chat completions works everywhere.
-        "litellm_settings": {"use_chat_completions_url_for_anthropic_messages": True},
+        "litellm_settings": litellm_settings,
     }
 
 
@@ -198,7 +219,11 @@ def has_cloud_provider(config: dict[str, Any]) -> bool:
 
 
 def router_inputs(
-    local_model: str, config: dict[str, Any], context_tokens: int | None = None
+    local_model: str,
+    config: dict[str, Any],
+    context_tokens: int | None = None,
+    *,
+    api_base: str = CONTAINER_API_BASE,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """(litellm config, container env with API keys) from relaylm's config."""
     usable: dict[str, dict[str, Any]] = {}
@@ -208,7 +233,15 @@ def router_inputs(
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])
     keywords = complex_keywords(config)
-    cfg = build_litellm_config(local_model, usable, order, keywords, context_tokens)
+    cfg = build_litellm_config(
+        local_model,
+        usable,
+        order,
+        keywords,
+        context_tokens,
+        api_base=api_base,
+        team=config.get("mode") == "team",
+    )
     return cfg, env
 
 
@@ -219,14 +252,22 @@ def config_signature(config_text: str, image: str, port: int) -> str:
 
 
 class LiteLLMManager:
-    def __init__(self, runtime: str, port: int = ROUTER_PORT):
+    def __init__(
+        self,
+        runtime: str,
+        port: int = ROUTER_PORT,
+        host: str = LOOPBACK,
+        workers: int | None = None,
+    ):
         self.runtime = runtime
         self.port = port
         self.image = ROUTER_IMAGE
+        self.host = host
+        self.workers = workers
 
     @property
     def endpoint_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/v1"
+        return f"http://{local_host(self.host)}:{self.port}/v1"
 
     def _existing(self) -> list[tuple[str, str, str]]:
         return list_managed_containers(self.runtime, label=f"{MANAGED_LABEL}={_ROLE}")
@@ -239,7 +280,14 @@ class LiteLLMManager:
         Returns (container_id, reused).
         """
         text = yaml.safe_dump(litellm_config, sort_keys=True)
-        sig = config_signature(text, self.image, self.port)
+        extra_args = ["--config", "/app/config.yaml", "--port", str(ROUTER_PORT)]
+        if self.workers:
+            extra_args += ["--num_workers", str(self.workers)]
+        sig_text = text
+        if self.host != LOOPBACK or self.workers:
+            # Only team mode adds these, so single-user signatures stay put.
+            sig_text += f"|{self.host}|{self.workers}"
+        sig = config_signature(sig_text, self.image, self.port)
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(text)
 
@@ -267,9 +315,10 @@ class LiteLLMManager:
             ports={self.port: ROUTER_PORT},
             volumes=[f"{CONFIG_FILE}:/app/config.yaml:ro"],
             env=env,
-            extra_args=["--config", "/app/config.yaml", "--port", str(ROUTER_PORT)],
+            extra_args=extra_args,
             labels={MANAGED_LABEL: _ROLE, CONFIG_LABEL: sig},
             network=NETWORK,
+            host=self.host,
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -284,7 +333,7 @@ class LiteLLMManager:
     def wait_until_ready(
         self, container_id: str, timeout: float = 180.0, poll_interval: float = 2.0
     ) -> bool:
-        url = f"http://127.0.0.1:{self.port}/health/liveliness"
+        url = f"http://{local_host(self.host)}:{self.port}/health/liveliness"
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:

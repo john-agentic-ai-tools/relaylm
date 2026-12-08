@@ -32,6 +32,25 @@ VLLM_MIN_VRAM_GB = 24.0
 
 # vLLM's awq_marlin kernels need Ampere (sm80) or newer.
 MIN_AWQ_COMPUTE_CAP = 8.0
+# Team mode: shared users get the full context the vLLM cap allows.
+TEAM_MIN_CONTEXT_TOKENS = 32768
+
+
+def tensor_parallel_size(hardware: HardwareProfile) -> int:
+    """Largest power of two <= GPU count, up to 8: what TP head counts divide."""
+    n = min(len(hardware.gpu_vram_gb), 8)
+    tp = 1
+    while tp * 2 <= n:
+        tp *= 2
+    return tp
+
+
+def usable_free_vram_gb(hardware: HardwareProfile, tp: int = 1) -> float:
+    """Free VRAM across the first `tp` GPUs; TP splits evenly, so the
+    fullest GPU sets the limit."""
+    free = hardware.gpu_vram_free_gb[:tp]
+    return min(free) * tp if len(free) == tp else 0.0
+
 
 Backend = Literal["vllm", "llamacpp"]
 
@@ -50,6 +69,7 @@ def select_model(
     min_context: int = MIN_CONTEXT_TOKENS,
     safety_margin: float = SAFETY_MARGIN,
     is_available: Callable[[ModelSpec], bool] = lambda _spec: True,
+    tp: int = 1,
 ) -> ModelSpec | None:
     """Return the largest available registry model that fits, or None.
 
@@ -60,7 +80,7 @@ def select_model(
     """
     if backend == "llamacpp":
         return _select_gguf(hardware, min_context, safety_margin, is_available)
-    free_vram_gb = hardware.primary_gpu_vram_free_gb
+    free_vram_gb = usable_free_vram_gb(hardware, tp)
     if free_vram_gb <= 0:
         return None
 
@@ -76,7 +96,7 @@ def select_model(
             continue
         if no_awq and spec.quant == "awq":
             continue
-        if spec.min_runtime_gb(min_context) <= budget_gb and is_available(spec):
+        if spec.min_runtime_gb(min_context, tp) <= budget_gb and is_available(spec):
             return spec
     return None
 

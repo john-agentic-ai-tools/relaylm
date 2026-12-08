@@ -222,6 +222,9 @@ relaylm setup [OPTIONS]
 | `--max-model-len INTEGER` | *Advanced.* Override the auto-computed vLLM context length |
 | `--max-num-seqs INTEGER` | *Advanced.* Override the default concurrent-sequence cap (1) |
 | `--gpu-memory-util FLOAT` | *Advanced.* Override the auto-computed vLLM memory fraction |
+| `--team` | Shared server: LiteLLM listens on the network and vLLM is sized for many users and all GPUs. See [Team Mode](#team-mode) |
+| `--native` | With `--team`, on Linux: install vLLM and LiteLLM as systemd services instead of containers (run with `sudo`) |
+| `--bind TEXT` | With `--team`: the address LiteLLM listens on (default: `0.0.0.0`). vLLM always stays on localhost |
 
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
@@ -311,6 +314,44 @@ and are much faster.
 Use the local model for quick, short requests and keep a cloud provider
 configured for the rest: the [prompt router](#prompt-routing) already
 sends hard prompts to the cloud.
+
+### Team Mode
+
+Use team mode to run one shared vLLM + LiteLLM endpoint for a team on a
+Linux GPU server in your data center:
+
+```bash
+relaylm setup --team --yes                # containers (Podman or Docker)
+sudo relaylm setup --team --native --yes  # venvs + systemd, no containers
+```
+
+What changes compared with a developer setup:
+
+- **Exposure.** LiteLLM listens on `--bind` (default `0.0.0.0`, port
+  `--router-port`). vLLM has no authentication, so it stays on
+  `127.0.0.1`. Everyone uses the one router API key that setup prints.
+  Put a TLS reverse proxy in front if traffic leaves a trusted network.
+- **GPUs.** The model is split across the largest power-of-two number of
+  GPUs, up to 8 (`--tensor-parallel-size`). The registry includes
+  `Qwen/Qwen3-32B` and its AWQ build for larger servers. A 32k context
+  is required.
+- **vLLM tuning.** vLLM takes 90% of each GPU, so the server should be
+  dedicated to it. `--max-num-seqs` is set to the number of 8k-token
+  requests the KV cache can hold (between 8 and 256). Team mode always
+  uses vLLM, never llama.cpp, so it needs an NVIDIA GPU.
+- **LiteLLM tuning.** It runs one worker per 4 CPU cores (up to 8) with
+  a 600 s request timeout.
+- **Agents.** Agent autoconfig is skipped on the server. Point each
+  developer's agent at the printed endpoint and key.
+
+`--native` installs into `/opt/relaylm/{vllm,litellm}` and writes
+`/etc/relaylm/litellm.yml`, `/etc/relaylm/env` (mode 0600, holds the
+keys), and the `relaylm-vllm` and `relaylm-litellm` units. Services run
+as the `relaylm` system user, with the model cache in
+`/var/lib/relaylm/hf`. It needs the NVIDIA driver already installed.
+Running setup again changes nothing unless the settings changed. Logs:
+`journalctl -u relaylm-vllm`. After `relaylm providers add`, run setup
+again to apply the new key.
 
 ### Auto-Sizing
 

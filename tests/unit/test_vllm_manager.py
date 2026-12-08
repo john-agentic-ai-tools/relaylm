@@ -792,3 +792,54 @@ class TestRunningContext:
         assert self._ctx([("id", "exited", "sig")], ["-c", "16384"]) is None
         assert self._ctx([("id", "running", "sig")], ["-c"]) is None
         assert self._ctx([("id", "running", "sig")], []) is None
+
+
+class TestTeamArgs:
+    SPEC = ModelSpec(
+        name="Qwen/Qwen3-32B",
+        params_b=32.8,
+        hidden_size=5120,
+        num_layers=64,
+        kv_dim=1024,
+    )
+
+    def _team(self, **kw: object) -> vllm.ResolvedVLLMArgs:
+        overrides = vllm.VLLMOverrides(team=True, tensor_parallel_size=4, **kw)  # type: ignore[arg-type]
+        return vllm.build_vllm_args(
+            [self.SPEC], total_vram_gb=80.0, free_vram_gb=79.0, overrides=overrides
+        )
+
+    def test_tensor_parallel_and_cuda_graphs(self) -> None:
+        r = self._team()
+        i = r.args.index("--tensor-parallel-size")
+        assert r.args[i + 1] == "4"
+        assert "--enforce-eager" not in r.args
+        # Fixed share, so re-runs while vLLM holds the GPU render the same args.
+        assert r.util == 0.90
+
+    def test_batch_sized_from_kv_cache(self) -> None:
+        r = self._team()
+        # 4 × 72 GB budget - 65.6 GB weights leaves room for many 8k contexts.
+        assert 8 < r.max_num_seqs <= 256
+
+    def test_tiny_kv_budget_still_batches(self) -> None:
+        r = vllm.build_vllm_args(
+            [self.SPEC],
+            total_vram_gb=80.0,
+            free_vram_gb=79.0,
+            overrides=vllm.VLLMOverrides(team=True),
+        )
+        assert r.max_num_seqs == 8
+
+    def test_override_wins(self) -> None:
+        assert self._team(max_num_seqs=3).max_num_seqs == 3
+
+    def test_team_changes_signature_single_user_does_not(self) -> None:
+        m = vllm.VLLMManager(runtime="docker")
+        spec = [self.SPEC]
+        assert m._signature(spec, True, None) == m._signature(
+            spec, True, vllm.VLLMOverrides()
+        )
+        assert m._signature(spec, True, None) != m._signature(
+            spec, True, vllm.VLLMOverrides(team=True)
+        )
