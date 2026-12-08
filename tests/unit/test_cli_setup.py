@@ -2,8 +2,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from click.testing import Result
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from relaylm.cli.app import app
 from relaylm.config.loader import load_config, save_config
