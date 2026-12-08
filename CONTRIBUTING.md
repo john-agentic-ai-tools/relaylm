@@ -152,6 +152,19 @@ worth it for any model you expect users to run regularly.
 
 6. Your PR will be reviewed by maintainers. Address any feedback and update as needed.
 
+Give your PR a title that describes the change for users: merged PR titles
+become the release notes.
+
+## Releasing
+
+1. On a `release/vX.Y.Z` branch, set `version` in `pyproject.toml` and merge
+   it into `main` through a PR.
+2. Run the **Release** workflow on `main` (Actions → Release → Run workflow).
+   It runs the gates, publishes to PyPI, then tags `vX.Y.Z` and creates the
+   GitHub Release. Its notes list the PRs merged since the previous release.
+3. Before running it, fix any vague titles among those PRs: the notes use them
+   as they are.
+
 ## Questions?
 
 Open an issue on GitHub or reach out to the maintainers.
