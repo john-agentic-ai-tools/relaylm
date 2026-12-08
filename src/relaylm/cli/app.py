@@ -1201,6 +1201,30 @@ def cloud_check(
     typer.echo("No RelayLM settings found.", err=True)
 
 
+@cloud_app.command("instructions")
+def cloud_instructions(
+    write_to: Path | None = typer.Option(
+        None,
+        "--write",
+        help="Add them to this agent instruction file (e.g. AGENTS.md, CLAUDE.md) "
+        "as one marked section, replacing it on later runs.",
+    ),
+) -> None:
+    """Print setup instructions for a coding agent wiring a project to the
+    local cloud stack."""
+    from relaylm.cloud.instructions import render, write
+
+    if write_to is None:
+        typer.echo(render(), nl=False)
+        return
+    try:
+        write(write_to)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Wrote RelayLM cloud instructions to {write_to}.", err=True)
+
+
 @cloud_app.command("log")
 def cloud_log(
     run_id: str = typer.Option(
