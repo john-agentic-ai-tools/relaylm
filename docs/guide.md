@@ -314,6 +314,7 @@ and are much faster.
 Use the local model for quick, short requests and keep a cloud provider
 configured for the rest: the [prompt router](#prompt-routing) already
 sends hard prompts to the cloud.
+
 ### Team Mode
 
 Use team mode to run one shared vLLM + LiteLLM endpoint for a team on a
