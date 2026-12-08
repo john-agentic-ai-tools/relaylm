@@ -79,6 +79,7 @@ breakdown it computed — see [Backends](docs/guide.md#backends) and
 - [Claude Code setup](docs/setup-claude-code.md) — Claude Code with the Anthropic API
 - [Provider Configuration](docs/guide.md#provider-configuration) — Add Anthropic or OpenAI as cloud fallback
 - [Agent Setup](docs/guide.md#agent-configuration) — Auto-configure Claude Code and OpenCode
+- [Local Cloud Stack](docs/guide.md#local-cloud-stack) — Answer an app's Bedrock calls with the local model in development and tests
 - [Contributing](CONTRIBUTING.md) — Development workflow and how to contribute
 
 ## Commands
@@ -93,6 +94,12 @@ breakdown it computed — see [Backends](docs/guide.md#backends) and
 | `relaylm config show` | Print current configuration |
 | `relaylm config path` | Print configuration file path |
 | `relaylm config restore` | Restore configuration from a backup |
+| `relaylm cloud setup` | Start the local model for the local cloud stack, leaving agents alone |
+| `relaylm cloud run --target local\|bedrock\|direct -- <cmd>` | Run a command with its Bedrock calls answered locally, forwarded to AWS, or untouched |
+| `relaylm cloud serve` / `relaylm cloud env` | Serve the stack for an IDE test panel, and print its shell variables |
+| `relaylm cloud check` | Fail when a RelayLM setting is in a tracked file (pre-commit, CI) |
+| `relaylm cloud log` | Summarize logged calls, with optional estimated Bedrock cost |
+| `relaylm cloud instructions` | Print, or `--write` to a file, setup steps for a coding agent |
 
 ## License
 

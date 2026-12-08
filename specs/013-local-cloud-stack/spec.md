@@ -143,9 +143,11 @@ skipped, and a switch that lives in a file will one day be committed.
    authentication error, unchanged, and RelayLM never falls back to the
    local model silently.
 5. **Given** a test runner that RelayLM can't wrap, such as an IDE's test
-   panel, **When** the developer runs `relaylm cloud env --target local`,
-   **Then** RelayLM prints the same variables for bash or PowerShell, and
-   warns that they must stay out of committed files.
+   panel, **When** the developer runs `relaylm cloud serve --target local`
+   and then `relaylm cloud env`, **Then** RelayLM prints the same variables
+   for bash or PowerShell, and warns that they must stay out of committed
+   files. The target is chosen by `cloud serve`, since the variables are the
+   same for every proxied target.
 
 ---
 
