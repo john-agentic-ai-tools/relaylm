@@ -165,6 +165,8 @@ def setup(
         "--bind",
         help="With --team: address LiteLLM listens on. vLLM stays on localhost.",
     ),
+    # `relaylm cloud setup` turns this off: it must not touch agent setup (FR-001).
+    agents: bool = typer.Option(True, hidden=True),
 ) -> None:
     """Bootstrap the local AI routing environment."""
     from relaylm.config.backup import create_backup
@@ -744,7 +746,7 @@ def setup(
         cc_file = config.get("agents", {}).get("claude-code", {}).get("config_file")
         if cc_file and claude_code.remove(Path(cc_file)):
             typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
-    if not team:
+    if agents and not team:
         # After the router config is saved, so agent files get the new port.
         # A team server isn't where the coding agents run.
         typer.echo(run_autoconfig().summary)
@@ -774,7 +776,7 @@ def setup(
                 f'-d \'{{"model": "{AUTO_MODEL}", '
                 '"messages": [{"role": "user", "content": "Hello"}]}\''
             )
-        else:
+        elif agents:
             typer.echo(
                 "Run `relaylm autoconfig --claude-code` to route Claude Code too."
             )
@@ -1062,6 +1064,35 @@ _OPENAI_HELP = (
     "Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
     "Bedrock's OpenAI-compatible API."
 )
+
+
+@cloud_app.command("setup")
+def cloud_setup(
+    yes: bool = typer.Option(
+        False, "--yes", "--non-interactive", help="Auto-accept all prompts."
+    ),
+) -> None:
+    """Start the local model and router for the local cloud stack. Unlike
+    `relaylm setup`, it leaves your coding agents' config alone."""
+    setup(
+        models=None,
+        yes=yes,
+        runtime=None,
+        port=8000,
+        router="litellm",
+        router_port=4000,
+        max_model_len=None,
+        max_num_seqs=None,
+        gpu_memory_util=None,
+        team=False,
+        native=False,
+        bind="0.0.0.0",
+        agents=False,
+    )
+    typer.echo(
+        "Next, run your tests against the local model: "
+        "relaylm cloud run --target local -- <test command>"
+    )
 
 
 @cloud_app.command(

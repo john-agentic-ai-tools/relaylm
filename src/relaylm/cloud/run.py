@@ -27,7 +27,7 @@ def router_target(config: Mapping[str, Any]) -> tuple[str, str]:
     if router.get("type") != "litellm":
         raise RuntimeError(
             "The local cloud stack needs RelayLM's LiteLLM router. "
-            "Run `relaylm setup` (without `--router none`) first."
+            "Run `relaylm cloud setup` first."
         )
     host = local_host(router.get("host", "127.0.0.1"))
     return f"http://{host}:{router.get('port', ROUTER_PORT)}", master_key()
@@ -57,7 +57,8 @@ def make_proxy(
     url, key = router_target(config)
     if not router_ready(url):
         raise RuntimeError(
-            f"RelayLM's router is not answering at {url}. Run `relaylm setup` first."
+            f"RelayLM's router is not answering at {url}. "
+            "Run `relaylm cloud setup` first."
         )
     return Proxy(url, key, port=port, log=log)
 

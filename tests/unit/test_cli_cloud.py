@@ -43,7 +43,7 @@ def test_run_without_a_router_says_what_to_do() -> None:
     with patch("relaylm.cloud.run.router_ready", return_value=False):
         result = runner.invoke(app, ["cloud", "run", "--", *CHILD])
     assert result.exit_code == 1
-    assert "relaylm setup" in result.output
+    assert "relaylm cloud setup" in result.output
 
 
 def test_run_needs_the_litellm_router() -> None:
