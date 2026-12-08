@@ -1156,5 +1156,28 @@ def cloud_env_cmd(
     )
 
 
+@cloud_app.command("check")
+def cloud_check(
+    paths: list[Path] = typer.Argument(
+        None, help="Files or directories to scan (default: the current directory)."
+    ),
+) -> None:
+    """Find RelayLM endpoints, placeholder keys or markers in files that would
+    ship. Exits 1 when any is found; use it as a pre-commit hook or CI step."""
+    from relaylm.cloud.check import scan
+
+    hits = scan(paths or [Path(".")])
+    for hit in hits:
+        typer.echo(f"{hit.path}:{hit.line}: {hit.reason}")
+    if hits:
+        typer.echo(
+            f"{len(hits)} RelayLM setting(s) found. Remove them: use "
+            "`relaylm cloud run` instead of committed settings.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo("No RelayLM settings found.", err=True)
+
+
 if __name__ == "__main__":
     app()

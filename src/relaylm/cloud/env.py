@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 # Searchable, and accepted by no cloud: a leaked setting fails at once (FR-009b).
-PLACEHOLDER = "relaylm-local-placeholder"
+KEY_PREFIX = "relaylm-local-"
+PLACEHOLDER = KEY_PREFIX + "placeholder"
 MARKER = "RELAYLM_CLOUD"
 LOOPBACK = "127.0.0.1"
 DEFAULT_REGION = "us-east-1"
@@ -85,7 +86,7 @@ def relaylm_vars(base: Mapping[str, str]) -> list[str]:
         name
         for name, value in base.items()
         if name == MARKER
-        or value.startswith(PLACEHOLDER)
+        or value.startswith(KEY_PREFIX)
         or (name in _ENDPOINTS and value.startswith(_LOOPBACK_URL))
     ]
 
