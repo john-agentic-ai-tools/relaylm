@@ -1,0 +1,171 @@
+"""The real AWS SDK against the proxy, configured only by `cloud_env` (FR-002).
+
+A stub router stands in for LiteLLM: it records each request and answers
+with a canned chat completion, so no model or container is needed.
+"""
+
+import json
+import os
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+boto3 = pytest.importorskip("boto3")
+from botocore.exceptions import ClientError  # noqa: E402
+
+from relaylm.cloud.env import cloud_env  # noqa: E402
+from relaylm.cloud.proxy import Proxy  # noqa: E402
+
+SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}}
+
+
+class StubRouter:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.status = 200
+        self.reply: dict[str, Any] = {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": '{"answer": "ok"}'},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+        }
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _send(self, status: int, obj: Any) -> None:
+                body = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._send(200, "I'm alive!")
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                stub.requests.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": json.loads(self.rfile.read(n)),
+                    }
+                )
+                self._send(stub.status, stub.reply)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(
+            target=self.server.serve_forever, args=(0.05,), daemon=True
+        ).start()
+
+
+@pytest.fixture
+def router() -> Iterator[StubRouter]:
+    stub = StubRouter()
+    yield stub
+    stub.server.shutdown()
+
+
+@pytest.fixture
+def client(
+    router: StubRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[Any]:
+    # A developer machine with no AWS setup at all.
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    with Proxy(router.url, key="sk-master") as port:
+        for name, value in cloud_env({}, port, home=tmp_path).items():
+            monkeypatch.setenv(name, value)
+        # One attempt, as d3-forge-evaluate configures: no retry backoff in tests.
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+        # No endpoint, region or credentials in code: the app stays unchanged.
+        yield boto3.client("bedrock-runtime")
+
+
+def _converse(client: Any, **extra: Any) -> Any:
+    return client.converse(
+        modelId="us.amazon.nova-2-lite-v1:0",
+        system=[{"text": "JSON only."}],
+        messages=[{"role": "user", "content": [{"text": "Say ok"}]}],
+        inferenceConfig={"maxTokens": 100},
+        **extra,
+    )
+
+
+def test_converse_with_json_schema(client: Any, router: StubRouter) -> None:
+    fmt = {
+        "textFormat": {
+            "type": "json_schema",
+            "structure": {"jsonSchema": {"name": "r", "schema": json.dumps(SCHEMA)}},
+        }
+    }
+    resp = _converse(client, outputConfig=fmt)
+    assert resp["output"]["message"]["content"] == [{"text": '{"answer": "ok"}'}]
+    assert resp["stopReason"] == "end_turn"
+    assert resp["usage"] == {"inputTokens": 9, "outputTokens": 3, "totalTokens": 12}
+    sent = router.requests[0]
+    assert sent["path"] == "/v1/chat/completions"
+    assert sent["auth"] == "Bearer sk-master"
+    assert sent["body"]["model"] == "local"
+    assert sent["body"]["response_format"]["json_schema"]["schema"] == SCHEMA
+
+
+def test_converse_with_forced_tool(client: Any, router: StubRouter) -> None:
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "reply", "arguments": '{"answer": "ok"}'},
+    }
+    router.reply["choices"][0]["message"] = {"role": "assistant", "tool_calls": [call]}
+    router.reply["choices"][0]["finish_reason"] = "tool_calls"
+    spec = {"toolSpec": {"name": "reply", "inputSchema": {"json": SCHEMA}}}
+    resp = _converse(
+        client,
+        toolConfig={"tools": [spec], "toolChoice": {"tool": {"name": "reply"}}},
+    )
+    use = resp["output"]["message"]["content"][0]["toolUse"]
+    assert (use["name"], use["input"]) == ("reply", {"answer": "ok"})
+    assert resp["stopReason"] == "tool_use"
+
+
+def test_context_overflow_is_bedrocks_validation_error(
+    client: Any, router: StubRouter
+) -> None:
+    router.status = 400
+    router.reply = {"error": {"message": "maximum context length is 32768 tokens"}}
+    with pytest.raises(ClientError) as err:
+        _converse(client)
+    assert err.value.response["Error"]["Code"] == "ValidationException"
+    assert "32768" in err.value.response["Error"]["Message"]
+
+
+def test_streaming_is_refused_clearly(client: Any) -> None:
+    with pytest.raises(ClientError) as err:
+        client.converse_stream(
+            modelId="deepseek.v3.2",
+            messages=[{"role": "user", "content": [{"text": "x"}]}],
+        )
+    assert err.value.response["Error"]["Code"] == "ValidationException"
+    assert "not supported" in err.value.response["Error"]["Message"]
+
+
+def test_router_down_is_service_unavailable(client: Any, router: StubRouter) -> None:
+    router.server.shutdown()
+    router.server.server_close()
+    with pytest.raises(ClientError) as err:
+        _converse(client)
+    assert err.value.response["Error"]["Code"] == "ServiceUnavailableException"

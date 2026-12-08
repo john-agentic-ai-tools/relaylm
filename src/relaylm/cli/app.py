@@ -3,6 +3,7 @@ import getpass
 import os
 import sys
 import time
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1019,6 +1020,44 @@ def revert() -> None:
         return
     typer.echo(result.message, err=True)
     raise typer.Exit(code=1)
+
+
+cloud_app = typer.Typer(
+    help="Local cloud stack: answer an app's Bedrock calls with the local model."
+)
+app.add_typer(cloud_app, name="cloud")
+
+
+class CloudTarget(StrEnum):
+    local = "local"
+
+
+@cloud_app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def cloud_run(
+    cmd: list[str] = typer.Argument(..., help="The command to run, after `--`."),
+    target: CloudTarget = typer.Option(
+        CloudTarget.local, "--target", help="Where the command's model calls go."
+    ),
+) -> None:
+    """Run a command with its Bedrock calls answered by the local model.
+
+    Example: relaylm cloud run --target local -- pytest -q
+    """
+    from relaylm.cloud.run import run
+    from relaylm.config.loader import load_config
+
+    try:
+        code = run(cmd, load_config())
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except FileNotFoundError as exc:
+        typer.echo(f"Error: command not found: {cmd[0]}", err=True)
+        raise typer.Exit(code=127) from exc
+    raise typer.Exit(code=code)
 
 
 if __name__ == "__main__":

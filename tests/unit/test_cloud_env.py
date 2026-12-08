@@ -1,0 +1,66 @@
+from pathlib import Path
+
+import pytest
+
+from relaylm.cloud.env import PLACEHOLDER, cloud_env
+
+
+def test_endpoint_and_marker_always_set(tmp_path: Path) -> None:
+    env = cloud_env({"AWS_PROFILE": "dev"}, 4321, home=tmp_path)
+    assert env["AWS_ENDPOINT_URL_BEDROCK_RUNTIME"] == "http://127.0.0.1:4321"
+    assert env["RELAYLM_CLOUD"] == "1"
+    # Only the Bedrock runtime endpoint: S3 and the rest stay on AWS.
+    assert "AWS_ENDPOINT_URL" not in env
+
+
+def test_placeholders_only_when_no_aws_setup(tmp_path: Path) -> None:
+    env = cloud_env({}, 1, home=tmp_path)
+    assert env["AWS_ACCESS_KEY_ID"] == PLACEHOLDER
+    assert env["AWS_SECRET_ACCESS_KEY"] == PLACEHOLDER
+    assert env["AWS_REGION"] == "us-east-1"
+    assert env["AWS_DEFAULT_REGION"] == "us-east-1"  # the one botocore reads
+    assert PLACEHOLDER.startswith("relaylm-local-")
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        {"AWS_ACCESS_KEY_ID": "AKIA"},
+        {"AWS_PROFILE": "dev"},
+        {"AWS_BEARER_TOKEN_BEDROCK": "tok"},
+        {"AWS_WEB_IDENTITY_TOKEN_FILE": "/t"},
+        {"AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://x"},
+    ],
+)
+def test_real_credentials_are_never_replaced(base: dict, tmp_path: Path) -> None:
+    # Placeholders would break the app's real S3 or RDS calls.
+    env = cloud_env(base, 1, home=tmp_path)
+    assert "AWS_ACCESS_KEY_ID" not in env
+
+
+def test_aws_config_files_count_as_setup(tmp_path: Path) -> None:
+    (tmp_path / ".aws").mkdir()
+    (tmp_path / ".aws" / "config").write_text("[default]\nregion = eu-west-1\n")
+    env = cloud_env({}, 1, home=tmp_path)
+    # The file's region and credentials stay in charge.
+    assert "AWS_ACCESS_KEY_ID" not in env
+    assert "AWS_REGION" not in env
+
+
+def test_config_file_env_override_counts(tmp_path: Path) -> None:
+    cfg = tmp_path / "custom"
+    cfg.write_text("[default]\n")
+    env = cloud_env({"AWS_CONFIG_FILE": str(cfg)}, 1, home=tmp_path / "nohome")
+    assert "AWS_ACCESS_KEY_ID" not in env
+
+
+@pytest.mark.parametrize("var", ["AWS_REGION", "AWS_DEFAULT_REGION"])
+def test_region_kept(var: str, tmp_path: Path) -> None:
+    env = cloud_env({var: "eu-central-1"}, 1, home=tmp_path)
+    assert "AWS_REGION" not in env
+    assert "AWS_DEFAULT_REGION" not in env
+
+
+def test_bearer_token_is_never_set(tmp_path: Path) -> None:
+    # botocore switches bedrock-runtime to Bearer auth when it sees one.
+    assert "AWS_BEARER_TOKEN_BEDROCK" not in cloud_env({}, 1, home=tmp_path)
