@@ -3,12 +3,14 @@ import getpass
 import os
 import sys
 import time
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import typer
 
 if TYPE_CHECKING:
+    from relaylm.cloud.log import CallLog
     from relaylm.container.vllm import ResolvedVLLMArgs
 
 
@@ -163,6 +165,8 @@ def setup(
         "--bind",
         help="With --team: address LiteLLM listens on. vLLM stays on localhost.",
     ),
+    # `relaylm cloud setup` turns this off: it must not touch agent setup (FR-001).
+    agents: bool = typer.Option(True, hidden=True),
 ) -> None:
     """Bootstrap the local AI routing environment."""
     from relaylm.config.backup import create_backup
@@ -742,7 +746,7 @@ def setup(
         cc_file = config.get("agents", {}).get("claude-code", {}).get("config_file")
         if cc_file and claude_code.remove(Path(cc_file)):
             typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
-    if not team:
+    if agents and not team:
         # After the router config is saved, so agent files get the new port.
         # A team server isn't where the coding agents run.
         typer.echo(run_autoconfig().summary)
@@ -772,7 +776,7 @@ def setup(
                 f'-d \'{{"model": "{AUTO_MODEL}", '
                 '"messages": [{"role": "user", "content": "Hello"}]}\''
             )
-        else:
+        elif agents:
             typer.echo(
                 "Run `relaylm autoconfig --claude-code` to route Claude Code too."
             )
@@ -1019,6 +1023,269 @@ def revert() -> None:
         return
     typer.echo(result.message, err=True)
     raise typer.Exit(code=1)
+
+
+cloud_app = typer.Typer(
+    help="Local cloud stack: answer an app's Bedrock calls with the local model."
+)
+app.add_typer(cloud_app, name="cloud")
+
+
+class CloudTarget(StrEnum):
+    local = "local"
+    bedrock = "bedrock"
+    direct = "direct"
+
+
+class Shell(StrEnum):
+    bash = "bash"
+    powershell = "powershell"
+
+
+_TARGET_HELP = (
+    "local: the local model answers. bedrock: forwarded to AWS with your "
+    "session, still logged. direct: RelayLM out of the path, as in production."
+)
+_CAPTURE_HELP = "Also store prompt and reply text in the call log (off by default)."
+
+
+def _call_log(target: str, capture: bool) -> "CallLog":
+    import uuid
+
+    from relaylm.cloud.log import LOG_FILE, CallLog
+    from relaylm.config.loader import load_config
+
+    models = load_config().get("models") or [{}]
+    served = models[0].get("name")
+    return CallLog(LOG_FILE, uuid.uuid4().hex[:8], target, served, capture)
+
+
+_OPENAI_HELP = (
+    "Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
+    "Bedrock's OpenAI-compatible API."
+)
+
+
+@cloud_app.command("setup")
+def cloud_setup(
+    yes: bool = typer.Option(
+        False, "--yes", "--non-interactive", help="Auto-accept all prompts."
+    ),
+) -> None:
+    """Start the local model and router for the local cloud stack. Unlike
+    `relaylm setup`, it leaves your coding agents' config alone."""
+    setup(
+        models=None,
+        yes=yes,
+        runtime=None,
+        port=8000,
+        router="litellm",
+        router_port=4000,
+        max_model_len=None,
+        max_num_seqs=None,
+        gpu_memory_util=None,
+        team=False,
+        native=False,
+        bind="0.0.0.0",
+        agents=False,
+    )
+    typer.echo(
+        "Next, run your tests against the local model: "
+        "relaylm cloud run --target local -- <test command>"
+    )
+
+
+@cloud_app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def cloud_run(
+    cmd: list[str] = typer.Argument(..., help="The command to run, after `--`."),
+    target: CloudTarget = typer.Option(
+        CloudTarget.local, "--target", help=_TARGET_HELP
+    ),
+    openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
+    capture: bool = typer.Option(False, "--capture", help=_CAPTURE_HELP),
+) -> None:
+    """Run a command with its model calls routed to the chosen target.
+
+    Example: relaylm cloud run --target local -- pytest -q
+    """
+    from relaylm.cloud.log import one_line
+    from relaylm.cloud.run import run
+    from relaylm.config.loader import load_config
+
+    log = None if target == CloudTarget.direct else _call_log(target.value, capture)
+    try:
+        code = run(cmd, load_config(), target=target.value, openai=openai, log=log)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except FileNotFoundError as exc:
+        typer.echo(f"Error: command not found: {cmd[0]}", err=True)
+        raise typer.Exit(code=127) from exc
+    if log is not None:
+        typer.echo(one_line(log), err=True)
+    raise typer.Exit(code=code)
+
+
+_SERVE_PORT = 4100
+
+
+@cloud_app.command("serve")
+def cloud_serve(
+    target: CloudTarget = typer.Option(
+        CloudTarget.local, "--target", help=_TARGET_HELP
+    ),
+    port: int = typer.Option(_SERVE_PORT, "--port", help="Loopback port to listen on."),
+    capture: bool = typer.Option(False, "--capture", help=_CAPTURE_HELP),
+) -> None:
+    """Serve the local cloud stack in the foreground, for test runners that
+    `relaylm cloud run` can't wrap (an IDE's test panel)."""
+    from relaylm.cloud.run import make_proxy, serve
+    from relaylm.config.loader import load_config
+
+    if target == CloudTarget.direct:
+        typer.echo("Error: --target direct needs no server.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        log = _call_log(target.value, capture)
+        proxy = make_proxy(load_config(), target.value, port, log)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        typer.echo(
+            f"Error: port {port} is in use ({exc}). Pick another with --port.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    hint = (
+        f"relaylm cloud env --port {port} | Invoke-Expression"
+        if os.name == "nt"
+        else f'eval "$(relaylm cloud env --port {port})"'
+    )
+    typer.echo(
+        f"Serving on http://127.0.0.1:{port} (target: {target.value}). "
+        f"In the shell that runs your tests: {hint}\nPress Ctrl-C to stop."
+    )
+    serve(proxy)
+
+
+@cloud_app.command("env")
+def cloud_env_cmd(
+    port: int = typer.Option(
+        _SERVE_PORT, "--port", help="The port `cloud serve` uses."
+    ),
+    shell: Shell = typer.Option(
+        Shell.powershell if os.name == "nt" else Shell.bash, "--shell"
+    ),
+    openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
+    unset: bool = typer.Option(
+        False, "--unset", help="Print the lines that remove RelayLM's settings."
+    ),
+) -> None:
+    """Print the variables that route a shell to `relaylm cloud serve`.
+
+    The target is chosen by `cloud serve --target`, not here.
+    """
+    from relaylm.cloud.env import (
+        cloud_env,
+        relaylm_vars,
+        render_env,
+        render_unset,
+        strip_env,
+    )
+
+    if unset:
+        typer.echo(render_unset(relaylm_vars(os.environ), shell.value), nl=False)
+        return
+    variables = cloud_env(strip_env(os.environ), port, openai=openai)
+    typer.echo(render_env(variables, shell.value), nl=False)
+    typer.echo(
+        "Keep these lines out of committed files (.env, CI config, Dockerfiles): "
+        "`relaylm cloud check` finds them.",
+        err=True,
+    )
+
+
+@cloud_app.command("check")
+def cloud_check(
+    paths: list[Path] = typer.Argument(
+        None, help="Files or directories to scan (default: the current directory)."
+    ),
+) -> None:
+    """Find RelayLM endpoints, placeholder keys or markers in files that would
+    ship. Exits 1 when any is found; use it as a pre-commit hook or CI step."""
+    from relaylm.cloud.check import scan
+
+    hits = scan(paths or [Path(".")])
+    for hit in hits:
+        typer.echo(f"{hit.path}:{hit.line}: {hit.reason}")
+    if hits:
+        typer.echo(
+            f"{len(hits)} RelayLM setting(s) found. Remove them: use "
+            "`relaylm cloud run` instead of committed settings.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo("No RelayLM settings found.", err=True)
+
+
+@cloud_app.command("instructions")
+def cloud_instructions(
+    write_to: Path | None = typer.Option(
+        None,
+        "--write",
+        help="Add them to this agent instruction file (e.g. AGENTS.md, CLAUDE.md) "
+        "as one marked section, replacing it on later runs.",
+    ),
+) -> None:
+    """Print setup instructions for a coding agent wiring a project to the
+    local cloud stack."""
+    from relaylm.cloud.instructions import render, write
+
+    if write_to is None:
+        typer.echo(render(), nl=False)
+        return
+    try:
+        write(write_to)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Wrote RelayLM cloud instructions to {write_to}.", err=True)
+
+
+@cloud_app.command("log")
+def cloud_log(
+    run_id: str = typer.Option(
+        "last", "--run", help="A run id, `last` (default) or `all`."
+    ),
+    prices: Path | None = typer.Option(
+        None,
+        "--prices",
+        help="YAML of `model-id: {input: x, output: y}` in USD per 1k tokens, "
+        "to estimate the Bedrock cost avoided (local) or spent (bedrock).",
+    ),
+    calls: bool = typer.Option(False, "--calls", help="List every call too."),
+) -> None:
+    """Show what the local cloud stack's runs did."""
+    from relaylm.cloud.log import load_prices, read, render
+
+    records = read()
+    if run_id == "last" and records:
+        run_id = records[-1].get("run", "")
+    if run_id != "all":
+        records = [r for r in records if r.get("run") == run_id]
+    if not records:
+        typer.echo("No calls logged yet.", err=True)
+        return
+    try:
+        table = load_prices(prices) if prices else None
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(render(records, table, calls), nl=False)
 
 
 if __name__ == "__main__":

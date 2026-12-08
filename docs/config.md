@@ -127,3 +127,27 @@ providers:
     base_url: https://api.openai.com/v1
     keychain_service: relaylm-openai
 ```
+
+## Local Cloud Stack
+
+The `relaylm cloud` commands add nothing to `config.yml`: they use the model
+and router that `relaylm cloud setup` saved there. They read and write these
+files instead. See [Local Cloud Stack](guide.md#local-cloud-stack) for usage.
+
+| Command | Reads or writes |
+|---------|-----------------|
+| `relaylm cloud setup` | Writes `config.yml` like `relaylm setup`, without the `agents` entries |
+| `relaylm cloud run`, `relaylm cloud serve` | Append one JSON line per call to `~/.config/relaylm/cloud/calls.jsonl` (no rotation: delete it to start over) |
+| `relaylm cloud log --prices FILE` | Reads a price file you write (format below) |
+| `relaylm cloud instructions --write FILE` | Writes one marked section into `FILE` |
+| `relaylm cloud env`, `relaylm cloud check` | Nothing; they only print |
+
+The price file maps Bedrock model ids to USD per 1,000 tokens:
+
+```yaml
+anthropic.claude-sonnet-5-5:
+  input: 0.003
+  output: 0.015
+```
+
+Both `input` and `output` are required and must be numbers.

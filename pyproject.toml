@@ -47,10 +47,18 @@ dev = [
     "ruff>=0.5",
     "mypy>=1.10",
     "types-PyYAML>=6.0",
+    "boto3>=1.44.20",
+    "anthropic>=2.18.0",
+]
+cloud = [
+    "botocore>=1.44.20",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+relaylm = ["cloud/instructions.md"]
 
 [tool.ruff]
 target-version = "py311"
@@ -64,6 +72,11 @@ select = ["E", "F", "I", "N", "W", "UP"]
 python_version = "3.11"
 strict = true
 files = "src"
+
+[[tool.mypy.overrides]]
+# botocore (the optional `cloud` extra) ships no type stubs.
+module = ["botocore", "botocore.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

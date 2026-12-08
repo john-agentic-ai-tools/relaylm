@@ -2,8 +2,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from click.testing import Result
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from relaylm.cli.app import app
 from relaylm.config.loader import load_config, save_config
@@ -50,6 +49,7 @@ def _run(
     router: MagicMock | None = None,
     autoconfig: MagicMock | None = None,
     cloud: bool = False,
+    cmd: tuple[str, ...] = ("setup", "--yes"),
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
     router = router or _router()
@@ -67,7 +67,7 @@ def _run(
             autoconfig or MagicMock(return_value=MagicMock(summary="agents")),
         ),
     ):
-        result = runner.invoke(app, ["setup", "--yes", *args])
+        result = runner.invoke(app, [*cmd, *args])
     return result, cls
 
 
@@ -115,6 +115,24 @@ def test_autoconfig_runs_after_router_config_is_saved() -> None:
     result, _ = _run(["--router-port", "4123"], _manager(), autoconfig=autoconfig)
     assert result.exit_code == 0, result.output
     assert seen == [4123]
+
+
+def test_cloud_setup_starts_router_without_touching_agents() -> None:
+    router = _router()
+    autoconfig = MagicMock()
+    result, _ = _run(
+        [],
+        _manager(),
+        router=router,
+        autoconfig=autoconfig,
+        cmd=("cloud", "setup", "--yes"),
+    )
+    assert result.exit_code == 0, result.output
+    router.reconcile.assert_called_once()
+    autoconfig.assert_not_called()
+    assert load_config()["router"]["type"] == "litellm"
+    assert "autoconfig" not in result.output
+    assert "relaylm cloud run --target local" in result.output
 
 
 def test_setup_rejects_unknown_router() -> None:

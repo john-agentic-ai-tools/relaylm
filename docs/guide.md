@@ -8,6 +8,7 @@
 - [Basic Setup](#basic-setup)
 - [Provider Configuration](#provider-configuration)
 - [Agent Configuration](#agent-configuration)
+- [Local Cloud Stack](#local-cloud-stack)
 - [Configuration Management](#configuration-management)
 - [Troubleshooting](#troubleshooting)
 
@@ -623,6 +624,149 @@ relaylm autoconfig revert
 ```
 
 Restores `~/.config/relaylm/config.yml` from the most recent autoconfig backup, and restores the agent config files autoconfig wrote from their backups.
+
+---
+
+## Local Cloud Stack
+
+Use this when you build an app that calls Amazon Bedrock. The local model
+answers the app's Bedrock calls during development and tests, so you can
+iterate on prompts without AWS cost or an AWS session. Then you run the same
+tests against the real Bedrock before you ship. Production never uses
+RelayLM, and nothing about RelayLM goes into your app's code or repo.
+
+### What is answered locally
+
+| API | Client | Local answer |
+| --- | --- | --- |
+| Bedrock Converse | boto3/botocore `bedrock-runtime` `converse`, other AWS SDKs | Text, tool use, structured output |
+| Mantle Messages | Anthropic SDK `AnthropicBedrockMantle` | Yes |
+| Mantle OpenAI-compatible | OpenAI SDK | Yes, with `--openai` |
+
+Every Bedrock model id goes to the one local model. Streaming
+(`ConverseStream`), `InvokeModel`, agents and knowledge bases are not served,
+and images and documents are rejected; each fails with a clear "not
+supported by the RelayLM local stack" error rather than a wrong answer.
+Settings the local model can safely ignore, such as guardrail ids and cache
+points, are ignored and logged.
+
+### Setup
+
+```bash
+relaylm cloud setup
+```
+
+This starts the local model and the router like `relaylm setup`, but leaves
+your coding agents' config alone. If they are already running, it reuses
+them. For `--target bedrock`, also install the cloud extra:
+`pip install 'relaylm[cloud]'`.
+
+### Run your tests on a target
+
+Wrap the command that runs your tests:
+
+```bash
+relaylm cloud run --target local -- pytest -q
+relaylm cloud run --target bedrock -- pytest -q
+relaylm cloud run --target direct -- pytest -q
+```
+
+- **`local`** (default): the local model answers. No AWS credentials needed.
+- **`bedrock`**: each call is forwarded to AWS, re-signed with your own
+  session (`AWS_BEARER_TOKEN_BEDROCK` if set, otherwise your profile or SSO
+  login). If your session has expired, the app gets Bedrock's own error;
+  RelayLM never falls back to the local model.
+- **`direct`**: RelayLM is out of the path and removes any of its settings
+  from the environment, so the run is exactly what production sees. Use it as
+  the last check before shipping.
+
+RelayLM sets the SDKs' standard endpoint variables
+(`AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `ANTHROPIC_BEDROCK_MANTLE_BASE_URL`, and
+`OPENAI_BASE_URL` with `--openai`) for that one process only. Your app's other
+AWS calls (S3, DynamoDB) are untouched. Your app must not set these endpoints
+itself; a client built without an explicit endpoint reads them already.
+
+Add `--openai` when the app uses Bedrock's OpenAI-compatible API. Add
+`--capture` to keep prompt and reply text in the log.
+
+### IDE test panels
+
+For a test runner that `cloud run` can't wrap, serve the stack in the
+foreground and load its variables into the shell the tests run in:
+
+```bash
+relaylm cloud serve --target local      # leave running
+eval "$(relaylm cloud env)"             # bash, in the test shell
+relaylm cloud env | Invoke-Expression   # PowerShell
+```
+
+`relaylm cloud env --unset` prints the lines that remove them again. Never
+paste these lines into a committed file.
+
+### The leak guard
+
+```bash
+relaylm cloud check
+```
+
+It scans the files git tracks (every file outside git) for RelayLM
+endpoints, placeholder keys and markers, prints `file:line: reason` for each,
+and exits 1 if it finds any. Real Bedrock endpoints are not flagged. Add it to
+pre-commit:
+
+```yaml
+- repo: local
+  hooks:
+    - id: relaylm-cloud-check
+      name: relaylm cloud check
+      entry: relaylm cloud check
+      language: system
+      pass_filenames: false
+```
+
+or run it as a CI step. A setting that slips through anyway fails loudly: the
+placeholder keys are accepted by no cloud.
+
+### Call log and cost
+
+Every call through `local` or `bedrock` is logged to
+`~/.config/relaylm/cloud/calls.jsonl`: requested and served model, tokens,
+latency, stop reason, ignored settings, and whether a structured-output
+reply failed to parse as JSON (a schema miss). `cloud run` prints a one-line
+summary when the command ends.
+
+```bash
+relaylm cloud log                  # summary of the last run, per model
+relaylm cloud log --calls          # every call too
+relaylm cloud log --run all        # all runs
+relaylm cloud log --prices prices.yml
+```
+
+`--prices` adds the estimated Bedrock cost avoided (`local`) or spent
+(`bedrock`). RelayLM ships no price table, because prices change; write your
+own, in USD per 1,000 tokens:
+
+```yaml
+anthropic.claude-sonnet-5-5:
+  input: 0.003
+  output: 0.015
+```
+
+A model with no price shows `unknown`, never zero.
+
+### Let a coding agent wire up a project
+
+```bash
+relaylm cloud instructions                    # print them
+relaylm cloud instructions --write AGENTS.md  # or CLAUDE.md
+```
+
+These are step-by-step instructions for Claude Code, OpenCode or another
+agent. The agent lists the project's model calls and marks which are
+supported, makes sure each endpoint comes from the environment, adds
+`relaylm cloud check` to pre-commit, documents the three targets, and proves
+the setup with one local call. `--write` adds them as one marked section and
+replaces that section on later runs; the file still passes `cloud check`.
 
 ---
 
