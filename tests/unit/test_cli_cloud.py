@@ -1,5 +1,7 @@
+import json
 import os
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -140,3 +142,52 @@ def test_serve_reports_a_busy_port() -> None:
     assert result.exit_code == 1
     assert str(port) in result.output
     assert "--port" in result.output
+
+
+def test_run_ends_with_a_summary_that_flags_zero_calls() -> None:
+    _litellm_config()
+    with patch("relaylm.cloud.run.router_ready", return_value=True):
+        result = runner.invoke(app, ["cloud", "run", "--", *CHILD])
+    # CHILD makes no model call: a hint that the app may not read the variable.
+    assert "no model calls" in result.stderr
+
+
+def _log_records() -> None:
+    from relaylm.cloud.log import LOG_FILE
+
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"run": "old", "target": "local", "model": "m0", "input_tokens": 1,
+         "output_tokens": 1, "latency_ms": 1},
+        {"run": "new", "target": "local", "model": "deepseek.v3.2",
+         "input_tokens": 1000, "output_tokens": 1000, "latency_ms": 10,
+         "schema_miss": True},
+    ]  # fmt: skip
+    LOG_FILE.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_log_shows_the_last_run_by_default(tmp_path: Path) -> None:
+    _log_records()
+    result = runner.invoke(app, ["cloud", "log"])
+    assert result.exit_code == 0, result.output
+    assert "deepseek.v3.2" in result.stdout
+    assert "m0" not in result.stdout
+    everything = runner.invoke(app, ["cloud", "log", "--run", "all"])
+    assert "m0" in everything.stdout
+
+
+def test_log_with_prices(tmp_path: Path) -> None:
+    _log_records()
+    prices = tmp_path / "prices.yml"
+    prices.write_text("deepseek.v3.2: {input: 1.0, output: 2.0}\n")
+    result = runner.invoke(app, ["cloud", "log", "--prices", str(prices)])
+    assert "est. $3.00 avoided" in result.stdout
+
+
+def test_log_when_empty() -> None:
+    from relaylm.cloud.log import LOG_FILE
+
+    LOG_FILE.unlink(missing_ok=True)
+    result = runner.invoke(app, ["cloud", "log"])
+    assert result.exit_code == 0
+    assert "No calls logged" in result.output

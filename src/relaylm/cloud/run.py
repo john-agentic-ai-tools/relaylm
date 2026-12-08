@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from relaylm.cloud.env import cloud_env, strip_env
+from relaylm.cloud.log import CallLog
 from relaylm.cloud.proxy import Proxy
 
 
@@ -40,19 +41,25 @@ def router_ready(url: str) -> bool:
         return False
 
 
-def make_proxy(config: Mapping[str, Any], target: str, port: int = 0) -> Proxy:
+def make_proxy(
+    config: Mapping[str, Any],
+    target: str,
+    port: int = 0,
+    log: CallLog | None = None,
+) -> Proxy:
     """The proxy for `local` or `bedrock`. RuntimeError when the target can't
     work (router down, no AWS session); OSError when `port` is taken."""
     if target == "bedrock":
         from relaylm.cloud.forward import Forwarder
 
-        return Proxy(port=port, forwarder=Forwarder.from_env(strip_env(os.environ)))
+        fwd = Forwarder.from_env(strip_env(os.environ))
+        return Proxy(port=port, forwarder=fwd, log=log)
     url, key = router_target(config)
     if not router_ready(url):
         raise RuntimeError(
             f"RelayLM's router is not answering at {url}. Run `relaylm setup` first."
         )
-    return Proxy(url, key, port=port)
+    return Proxy(url, key, port=port, log=log)
 
 
 def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
@@ -68,6 +75,7 @@ def run(
     *,
     target: str = "local",
     openai: bool = False,
+    log: CallLog | None = None,
 ) -> int:
     """Run `cmd` on `target`; return its exit code.
 
@@ -78,7 +86,7 @@ def run(
     base = strip_env(os.environ)
     if target == "direct":
         return _child(cmd, base)
-    with make_proxy(config, target) as port:
+    with make_proxy(config, target, log=log) as port:
         return _child(cmd, {**base, **cloud_env(base, port, openai=openai)})
 
 

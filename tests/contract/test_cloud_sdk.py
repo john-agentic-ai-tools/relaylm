@@ -337,3 +337,50 @@ def test_bedrock_target_forwards_resigned_and_returns_bedrocks_reply(
     seen = aws.seen[0]
     assert seen["path"] == "/model/deepseek.v3.2/converse"
     assert "/us-east-1/bedrock/aws4_request" in seen["headers"]["authorization"]
+
+
+def test_calls_are_logged_without_text(
+    router: StubRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from relaylm.cloud.log import CallLog, read
+
+    for name in list(os.environ):
+        if name.startswith(("AWS_", "ANTHROPIC_")):
+            monkeypatch.delenv(name)
+    path = tmp_path / "calls.jsonl"
+    log = CallLog(path, run="t1", target="local", served="Qwen/Qwen3-8B")
+    router.reply["choices"][0]["message"]["content"] = "not json"
+    with Proxy(router.url, key="sk-master", log=log) as port:
+        for name, value in cloud_env({}, port, home=tmp_path).items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+        fmt = {
+            "textFormat": {
+                "type": "json_schema",
+                "structure": {
+                    "jsonSchema": {"name": "r", "schema": json.dumps(SCHEMA)}
+                },
+            }
+        }
+        _converse(
+            boto3.client("bedrock-runtime"),
+            outputConfig=fmt,
+            guardrailConfig={"guardrailIdentifier": "g", "guardrailVersion": "1"},
+        )
+        mantle = anthropic.AnthropicBedrockMantle(aws_region="us-east-1", max_retries=0)
+        mantle.messages.create(
+            model="anthropic.claude-sonnet-5-5",
+            max_tokens=10,
+            messages=[{"role": "user", "content": "x"}],
+        )
+    converse_rec, messages_rec = read(path)
+    assert converse_rec["model"] == "us.amazon.nova-2-lite-v1:0"
+    assert converse_rec["served"] == "Qwen/Qwen3-8B"
+    assert (converse_rec["input_tokens"], converse_rec["output_tokens"]) == (9, 3)
+    assert converse_rec["schema_miss"] is True
+    assert converse_rec["ignored"] == ["guardrailConfig"]
+    assert messages_rec["api"] == "messages"
+    assert messages_rec["model"] == "anthropic.claude-sonnet-5-5"
+    assert messages_rec["input_tokens"] == 7
+    assert "prompt" not in converse_rec and "reply" not in converse_rec
+    assert "Say ok" not in path.read_text()  # no prompt text without --capture

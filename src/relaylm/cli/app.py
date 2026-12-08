@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 if TYPE_CHECKING:
+    from relaylm.cloud.log import CallLog
     from relaylm.container.vllm import ResolvedVLLMArgs
 
 
@@ -1043,6 +1044,20 @@ _TARGET_HELP = (
     "local: the local model answers. bedrock: forwarded to AWS with your "
     "session, still logged. direct: RelayLM out of the path, as in production."
 )
+_CAPTURE_HELP = "Also store prompt and reply text in the call log (off by default)."
+
+
+def _call_log(target: str, capture: bool) -> "CallLog":
+    import uuid
+
+    from relaylm.cloud.log import LOG_FILE, CallLog
+    from relaylm.config.loader import load_config
+
+    models = load_config().get("models") or [{}]
+    served = models[0].get("name")
+    return CallLog(LOG_FILE, uuid.uuid4().hex[:8], target, served, capture)
+
+
 _OPENAI_HELP = (
     "Also route the OpenAI SDK (OPENAI_BASE_URL), for apps that use "
     "Bedrock's OpenAI-compatible API."
@@ -1059,22 +1074,27 @@ def cloud_run(
         CloudTarget.local, "--target", help=_TARGET_HELP
     ),
     openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
+    capture: bool = typer.Option(False, "--capture", help=_CAPTURE_HELP),
 ) -> None:
     """Run a command with its model calls routed to the chosen target.
 
     Example: relaylm cloud run --target local -- pytest -q
     """
+    from relaylm.cloud.log import one_line
     from relaylm.cloud.run import run
     from relaylm.config.loader import load_config
 
+    log = None if target == CloudTarget.direct else _call_log(target.value, capture)
     try:
-        code = run(cmd, load_config(), target=target.value, openai=openai)
+        code = run(cmd, load_config(), target=target.value, openai=openai, log=log)
     except RuntimeError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     except FileNotFoundError as exc:
         typer.echo(f"Error: command not found: {cmd[0]}", err=True)
         raise typer.Exit(code=127) from exc
+    if log is not None:
+        typer.echo(one_line(log), err=True)
     raise typer.Exit(code=code)
 
 
@@ -1087,6 +1107,7 @@ def cloud_serve(
         CloudTarget.local, "--target", help=_TARGET_HELP
     ),
     port: int = typer.Option(_SERVE_PORT, "--port", help="Loopback port to listen on."),
+    capture: bool = typer.Option(False, "--capture", help=_CAPTURE_HELP),
 ) -> None:
     """Serve the local cloud stack in the foreground, for test runners that
     `relaylm cloud run` can't wrap (an IDE's test panel)."""
@@ -1097,7 +1118,8 @@ def cloud_serve(
         typer.echo("Error: --target direct needs no server.", err=True)
         raise typer.Exit(code=2)
     try:
-        proxy = make_proxy(load_config(), target.value, port)
+        log = _call_log(target.value, capture)
+        proxy = make_proxy(load_config(), target.value, port, log)
     except RuntimeError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1177,6 +1199,38 @@ def cloud_check(
         )
         raise typer.Exit(code=1)
     typer.echo("No RelayLM settings found.", err=True)
+
+
+@cloud_app.command("log")
+def cloud_log(
+    run_id: str = typer.Option(
+        "last", "--run", help="A run id, `last` (default) or `all`."
+    ),
+    prices: Path | None = typer.Option(
+        None,
+        "--prices",
+        help="YAML of `model-id: {input: x, output: y}` in USD per 1k tokens, "
+        "to estimate the Bedrock cost avoided (local) or spent (bedrock).",
+    ),
+    calls: bool = typer.Option(False, "--calls", help="List every call too."),
+) -> None:
+    """Show what the local cloud stack's runs did."""
+    from relaylm.cloud.log import load_prices, read, render
+
+    records = read()
+    if run_id == "last" and records:
+        run_id = records[-1].get("run", "")
+    if run_id != "all":
+        records = [r for r in records if r.get("run") == run_id]
+    if not records:
+        typer.echo("No calls logged yet.", err=True)
+        return
+    try:
+        table = load_prices(prices) if prices else None
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(render(records, table, calls), nl=False)
 
 
 if __name__ == "__main__":
