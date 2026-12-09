@@ -153,11 +153,24 @@ def test_expired_sso_login_that_can_refresh_counts_as_setup(tmp_path: Path) -> N
     )
 
 
-def test_aws_profile_with_static_keys_counts_as_setup(tmp_path: Path) -> None:
-    _aws(tmp_path, "", "[dev]\naws_access_key_id = AKIA\naws_secret_access_key = s\n")
-    assert "AWS_ACCESS_KEY_ID" not in cloud_env(
-        {"AWS_PROFILE": "dev"}, 1, home=tmp_path
+@pytest.mark.parametrize(
+    "base",
+    [
+        {"AWS_PROFILE": "dev"},
+        {"AWS_DEFAULT_PROFILE": "dev"},
+        # botocore reads AWS_DEFAULT_PROFILE first, so `other` is ignored.
+        {"AWS_DEFAULT_PROFILE": "dev", "AWS_PROFILE": "other"},
+    ],
+)
+def test_aws_profile_with_static_keys_counts_as_setup(
+    base: dict[str, str], tmp_path: Path
+) -> None:
+    _aws(
+        tmp_path,
+        "[profile other]\nregion = eu-west-1\n",
+        "[dev]\naws_access_key_id = AKIA\naws_secret_access_key = s\n",
     )
+    assert "AWS_ACCESS_KEY_ID" not in cloud_env(base, 1, home=tmp_path)
 
 
 def test_region_only_default_profile_gets_placeholder_keys(tmp_path: Path) -> None:

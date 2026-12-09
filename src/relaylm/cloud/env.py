@@ -46,10 +46,11 @@ _SOURCES = {
 
 
 def _profile(base: Mapping[str, str], home: Path) -> dict[str, str] | None:
-    """Settings of the profile botocore uses (`AWS_PROFILE`, else default)
-    from both AWS files. None if a file is unreadable or a named profile
-    doesn't exist: botocore fails then whatever RelayLM sets."""
-    name = base.get("AWS_PROFILE") or "default"
+    """Settings of the profile botocore uses (`AWS_DEFAULT_PROFILE`, then
+    `AWS_PROFILE`, else default) from both AWS files. None if a file is
+    unreadable or a named profile doesn't exist: botocore fails then whatever
+    RelayLM sets."""
+    name = base.get("AWS_DEFAULT_PROFILE") or base.get("AWS_PROFILE") or "default"
     sections = (
         ("default", "profile default") if name == "default" else (f"profile {name}",)
     )

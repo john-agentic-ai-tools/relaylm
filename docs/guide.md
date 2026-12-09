@@ -747,8 +747,8 @@ relaylm cloud run --target direct -- pytest -q
   when botocore could find none, RelayLM sets placeholder
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_REGION` if no
   region is set. That covers no keys, no default profile, and a profile in
-  use (`AWS_PROFILE`, else the default) whose SSO login has expired and can't
-  be refreshed. RelayLM decides this from the cached login in `~/.aws/sso/cache`,
+  use (`AWS_DEFAULT_PROFILE`, then `AWS_PROFILE`, else the default) whose SSO
+  login has expired and can't be refreshed. RelayLM decides this from the cached login in `~/.aws/sso/cache`,
   without logging in or making a network call. Your app's other AWS clients
   get the placeholders too, but those had no credentials to lose. With working
   credentials (environment keys, a profile with keys, a role or a
