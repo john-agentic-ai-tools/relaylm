@@ -147,10 +147,15 @@ def test_converse_with_json_schema(client: Any, router: StubRouter) -> None:
     assert sent["body"]["response_format"]["json_schema"]["schema"] == SCHEMA
 
 
+@pytest.mark.parametrize("profile", [{}, {"AWS_PROFILE": "dev"}])
 def test_converse_works_for_an_sso_only_developer(
-    router: StubRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    profile: dict[str, str],
+    router: StubRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    # The usual developer: SSO profiles, no default profile, no live session.
+    # The usual developer: SSO profiles, no default profile, no live session,
+    # maybe with AWS_PROFILE left set: the placeholder keys must still win.
     for name in list(os.environ):
         if name.startswith("AWS_"):
             monkeypatch.delenv(name)
@@ -165,13 +170,15 @@ def test_converse_works_for_an_sso_only_developer(
         "AWS_CONFIG_FILE": str(config),
         "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / ".aws" / "credentials"),
         "AWS_MAX_ATTEMPTS": "1",
+        **profile,
     }
     for name, value in files.items():
         monkeypatch.setenv(name, value)
     with Proxy(router.url, key="sk-master") as port:
         for name, value in cloud_env(files, port, home=tmp_path).items():
             monkeypatch.setenv(name, value)
-        reply = _converse(boto3.client("bedrock-runtime"))
+        # A new session: boto3.client reuses one that read an earlier config.
+        reply = _converse(boto3.session.Session().client("bedrock-runtime"))
     assert reply["output"]["message"]["content"][0]["text"] == '{"answer": "ok"}'
 
 

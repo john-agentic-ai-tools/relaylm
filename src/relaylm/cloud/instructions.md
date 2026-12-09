@@ -88,9 +88,10 @@ instead: a live eval, an integration test or a probe script.
 Add `--openai` when the project uses the OpenAI-compatible API. Mention that
 the developer runs `relaylm cloud setup` once first. RelayLM sets only the
 endpoint variables, plus placeholder credentials (and a region if none is
-set) when botocore could find no credentials, as with SSO profiles alone. Variables the app reads itself, such as
-`AWS_REGION`, must be set as usual, even for `local`: say so if the app needs
-them.
+set) when botocore could find no credentials, as with SSO profiles alone or
+an `AWS_PROFILE` whose SSO login has expired. Variables the app reads itself,
+such as `AWS_REGION`, must be set as usual, even for `local`: say so if the
+app needs them.
 
 ### 6. Verify with one real call
 

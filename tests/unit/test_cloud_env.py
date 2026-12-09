@@ -93,16 +93,71 @@ def test_default_sso_profile_without_a_cached_token_gets_placeholders(
     assert "AWS_REGION" not in env  # the profile's own region is used
 
 
-def test_default_sso_profile_with_a_cached_token_counts_as_setup(
+FUTURE = "2999-01-01T00:00:00Z"
+PAST = "2000-01-01T00:00:00Z"
+
+
+def _token(home: Path, **fields: str) -> None:
+    import hashlib
+    import json
+
+    cache = home / ".aws" / "sso" / "cache"
+    cache.mkdir(parents=True)
+    name = f"{hashlib.sha1(b'corp').hexdigest()}.json"
+    (cache / name).write_text(json.dumps(fields))
+
+
+def test_default_sso_profile_with_a_live_login_counts_as_setup(
     tmp_path: Path,
 ) -> None:
-    import hashlib
-
     _aws(tmp_path, SSO_ONLY.replace("[profile dev]", "[default]"))
-    cache = tmp_path / ".aws" / "sso" / "cache"
-    cache.mkdir(parents=True)
-    (cache / f"{hashlib.sha1(b'corp').hexdigest()}.json").write_text("{}")
+    _token(tmp_path, accessToken="t", expiresAt=FUTURE)
     assert "AWS_ACCESS_KEY_ID" not in cloud_env({}, 1, home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        {"accessToken": "t", "expiresAt": PAST},  # expired, nothing to refresh it
+        {
+            "accessToken": "t",
+            "expiresAt": PAST,
+            "refreshToken": "r",
+            "registrationExpiresAt": PAST,  # the refresh client expired too
+        },
+    ],
+)
+def test_aws_profile_with_an_expired_sso_login_gets_placeholders(
+    token: dict, tmp_path: Path
+) -> None:
+    # The profile stays set in the shell for live Bedrock runs; botocore
+    # would raise TokenRetrievalError before sending anything.
+    _aws(tmp_path, SSO_ONLY)
+    _token(tmp_path, **token)
+    env = cloud_env({"AWS_PROFILE": "dev"}, 1, home=tmp_path)
+    assert env["AWS_ACCESS_KEY_ID"] == PLACEHOLDER
+    assert "AWS_REGION" not in env  # the profile's own region is used
+
+
+def test_expired_sso_login_that_can_refresh_counts_as_setup(tmp_path: Path) -> None:
+    _aws(tmp_path, SSO_ONLY)
+    _token(
+        tmp_path,
+        accessToken="t",
+        expiresAt=PAST,
+        refreshToken="r",
+        registrationExpiresAt=FUTURE,
+    )
+    assert "AWS_ACCESS_KEY_ID" not in cloud_env(
+        {"AWS_PROFILE": "dev"}, 1, home=tmp_path
+    )
+
+
+def test_aws_profile_with_static_keys_counts_as_setup(tmp_path: Path) -> None:
+    _aws(tmp_path, "", "[dev]\naws_access_key_id = AKIA\naws_secret_access_key = s\n")
+    assert "AWS_ACCESS_KEY_ID" not in cloud_env(
+        {"AWS_PROFILE": "dev"}, 1, home=tmp_path
+    )
 
 
 def test_region_only_default_profile_gets_placeholder_keys(tmp_path: Path) -> None:

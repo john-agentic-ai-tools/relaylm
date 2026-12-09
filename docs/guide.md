@@ -744,13 +744,16 @@ relaylm cloud run --target direct -- pytest -q
 ```
 
 - **`local`** (default): the local model answers. No AWS credentials needed:
-  when botocore could find none (no keys, no default profile, or a default
-  SSO profile with no cached login, as with SSO profiles alone), RelayLM sets
-  placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus
-  `AWS_REGION` if no region is set. Your app's other AWS clients get them
-  too, but those had no credentials to lose. With working credentials
-  (environment keys, `AWS_PROFILE`, a default profile with keys, a role or
-  a credential process, or a cached SSO login), RelayLM sets none.
+  when botocore could find none, RelayLM sets placeholder
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_REGION` if no
+  region is set. That covers no keys, no default profile, and a profile in
+  use (`AWS_PROFILE`, else the default) whose SSO login has expired and can't
+  be refreshed. RelayLM decides this from the cached login in `~/.aws/sso/cache`,
+  without logging in or making a network call. Your app's other AWS clients
+  get the placeholders too, but those had no credentials to lose. With working
+  credentials (environment keys, a profile with keys, a role or a
+  credential process, or an SSO login that is live or can refresh), RelayLM
+  sets none.
 - **`bedrock`**: each call is forwarded to AWS, re-signed with your own
   session (`AWS_BEARER_TOKEN_BEDROCK` if set, otherwise your profile or SSO
   login). If your session has expired, the app gets Bedrock's own error;

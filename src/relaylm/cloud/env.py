@@ -3,14 +3,18 @@
 Only service-specific endpoint variables are set, so the app's other AWS
 calls (S3, RDS) are untouched. Placeholder credentials (and a region, if none
 is set) are added only when botocore could find no credentials at all, such as
-SSO profiles with no default profile: they would otherwise replace the
-developer's real ones. `AWS_BEARER_TOKEN_BEDROCK` is never set, because
-botocore switches bedrock-runtime to Bearer auth when it sees one.
+SSO profiles with no default profile, or an `AWS_PROFILE` whose SSO login has
+expired: they would otherwise replace the developer's real ones. Environment
+keys win over `AWS_PROFILE` in botocore, so the placeholders still apply.
+`AWS_BEARER_TOKEN_BEDROCK` is never set, because botocore switches
+bedrock-runtime to Bearer auth when it sees one.
 """
 
 import configparser
 import hashlib
+import json
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 from relaylm.netproxy import proxy_env
@@ -24,7 +28,6 @@ DEFAULT_REGION = "us-east-1"
 
 _CREDENTIAL_VARS = (
     "AWS_ACCESS_KEY_ID",
-    "AWS_PROFILE",
     "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_WEB_IDENTITY_TOKEN_FILE",
     "AWS_CONTAINER_CREDENTIALS_FULL_URI",
@@ -42,31 +45,62 @@ _SOURCES = {
 }
 
 
-def _default_profile(base: Mapping[str, str], home: Path) -> dict[str, str] | None:
-    """The default profile's settings from both AWS files; None if unreadable."""
-    settings: dict[str, str] = {}
-    files = (
-        (base.get("AWS_CONFIG_FILE") or home / ".aws" / "config", "profile default"),
-        (base.get("AWS_SHARED_CREDENTIALS_FILE") or home / ".aws" / "credentials", ""),
+def _profile(base: Mapping[str, str], home: Path) -> dict[str, str] | None:
+    """Settings of the profile botocore uses (`AWS_PROFILE`, else default)
+    from both AWS files. None if a file is unreadable or a named profile
+    doesn't exist: botocore fails then whatever RelayLM sets."""
+    name = base.get("AWS_PROFILE") or "default"
+    sections = (
+        ("default", "profile default") if name == "default" else (f"profile {name}",)
     )
-    for path, alias in files:
+    settings: dict[str, str] = {}
+    found = name == "default"
+    files = (
+        (base.get("AWS_CONFIG_FILE") or home / ".aws" / "config", sections),
+        (
+            base.get("AWS_SHARED_CREDENTIALS_FILE") or home / ".aws" / "credentials",
+            (name,),
+        ),
+    )
+    for path, names in files:
         parser = configparser.ConfigParser(interpolation=None)
         try:
             parser.read(path, encoding="utf-8")
         except (configparser.Error, UnicodeDecodeError):
             return None
-        for section in ("default", alias):
+        for section in names:
             if parser.has_section(section):
                 settings.update(parser[section])
-    return settings
+                found = True
+    return settings if found else None
 
 
-def _sso_token_cached(settings: Mapping[str, str], home: Path) -> bool:
-    # botocore's cache file name; it may refresh an expired token, so a
-    # file at all counts (no network call to find out).
+def _future(value: object, now: datetime) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        when = datetime.fromisoformat(value.replace("UTC", "+00:00"))
+    except ValueError:
+        return True  # a format we can't read: let botocore decide
+    return (when if when.tzinfo else when.replace(tzinfo=UTC)) > now
+
+
+def _sso_login_live(settings: Mapping[str, str], home: Path) -> bool:
+    """True when botocore can use the cached SSO login without asking the
+    developer to log in: the token is unexpired, or it can be refreshed."""
     key = settings.get("sso_session") or settings.get("sso_start_url", "")
-    name = hashlib.sha1(key.encode()).hexdigest() + ".json"
-    return (home / ".aws" / "sso" / "cache" / name).is_file()
+    name = hashlib.sha1(key.encode()).hexdigest() + ".json"  # botocore's name
+    try:
+        token = json.loads((home / ".aws" / "sso" / "cache" / name).read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(token, dict):
+        return False
+    now = datetime.now(UTC)
+    return _future(token.get("expiresAt"), now) or (
+        bool(token.get("refreshToken"))
+        and _future(token.get("registrationExpiresAt"), now)
+    )
 
 
 def _has_aws_setup(base: Mapping[str, str], home: Path) -> tuple[bool, bool]:
@@ -75,14 +109,14 @@ def _has_aws_setup(base: Mapping[str, str], home: Path) -> tuple[bool, bool]:
     region = bool(base.get("AWS_REGION") or base.get("AWS_DEFAULT_REGION"))
     if any(base.get(v) for v in _CREDENTIAL_VARS):
         return True, region
-    settings = _default_profile(base, home)
+    settings = _profile(base, home)
     if settings is None:
-        return True, region  # a file botocore can't read either: leave it alone
+        return True, region  # leave it alone: botocore reports the problem
     region = region or "region" in settings
     if _SOURCES & settings.keys():
         return True, region
     if "sso_session" in settings or "sso_start_url" in settings:
-        return _sso_token_cached(settings, home), region
+        return _sso_login_live(settings, home), region
     return False, region
 
 
