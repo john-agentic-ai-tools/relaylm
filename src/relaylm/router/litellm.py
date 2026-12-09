@@ -4,6 +4,7 @@ to the first configured cloud provider. Stand-in until the Rust router ships.
 
 import hashlib
 import json
+import os
 import secrets
 import time
 import urllib.error
@@ -12,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from relaylm import netproxy
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.container.runtime import (
     container_status,
@@ -289,6 +291,8 @@ class LiteLLMManager:
         if self.host != LOOPBACK or self.workers:
             # Only team mode adds these, so single-user signatures stay put.
             sig_text += f"|{self.host}|{self.workers}"
+        if proxy := netproxy.signature(os.environ):
+            sig_text += f"|{proxy}"  # only behind a proxy, so others stay put
         sig = config_signature(sig_text, self.image, self.port)
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(text)

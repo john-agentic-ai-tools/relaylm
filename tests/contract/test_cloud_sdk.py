@@ -147,6 +147,41 @@ def test_converse_with_json_schema(client: Any, router: StubRouter) -> None:
     assert sent["body"]["response_format"]["json_schema"]["schema"] == SCHEMA
 
 
+@pytest.mark.parametrize("profile", [{}, {"AWS_PROFILE": "dev"}])
+def test_converse_works_for_an_sso_only_developer(
+    profile: dict[str, str],
+    router: StubRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # The usual developer: SSO profiles, no default profile, no live session,
+    # maybe with AWS_PROFILE left set: the placeholder keys must still win.
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    (tmp_path / ".aws").mkdir()
+    config = tmp_path / ".aws" / "config"
+    config.write_text(
+        "[sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\n"
+        "sso_region = us-east-1\n\n[profile dev]\nsso_session = corp\n"
+        "sso_account_id = 111111111111\nsso_role_name = Dev\n"
+    )
+    files = {
+        "AWS_CONFIG_FILE": str(config),
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / ".aws" / "credentials"),
+        "AWS_MAX_ATTEMPTS": "1",
+        **profile,
+    }
+    for name, value in files.items():
+        monkeypatch.setenv(name, value)
+    with Proxy(router.url, key="sk-master") as port:
+        for name, value in cloud_env(files, port, home=tmp_path).items():
+            monkeypatch.setenv(name, value)
+        # A new session: boto3.client reuses one that read an earlier config.
+        reply = _converse(boto3.session.Session().client("bedrock-runtime"))
+    assert reply["output"]["message"]["content"][0]["text"] == '{"answer": "ok"}'
+
+
 def test_converse_with_forced_tool(client: Any, router: StubRouter) -> None:
     call = {
         "id": "call_1",
@@ -232,6 +267,25 @@ def test_mantle_messages_reach_the_local_model(
     assert sent["anthropic-version"]
     assert sent["body"]["model"] == "local"
     assert sent["body"]["output_config"] == fmt
+
+
+def test_mantle_counts_every_input_token_when_no_cache_was_asked(
+    mantle_env: int, router: StubRouter
+) -> None:
+    # llama.cpp's prompt cache hit: the router reports most tokens as cached.
+    router.messages_reply["usage"] = {
+        "input_tokens": 1,
+        "cache_read_input_tokens": 34,
+        "output_tokens": 2,
+    }
+    client = anthropic.AnthropicBedrockMantle(aws_region="us-east-1", max_retries=0)
+    reply = client.messages.create(
+        model="anthropic.claude-sonnet-5-5",
+        max_tokens=10,
+        messages=[{"role": "user", "content": "Say ok"}],
+    )
+    assert reply.usage.input_tokens == 35
+    assert not reply.usage.cache_read_input_tokens
 
 
 def test_mantle_router_down_is_an_api_error(
@@ -377,7 +431,7 @@ def test_calls_are_logged_without_text(
     assert converse_rec["model"] == "us.amazon.nova-2-lite-v1:0"
     assert converse_rec["served"] == "Qwen/Qwen3-8B"
     assert (converse_rec["input_tokens"], converse_rec["output_tokens"]) == (9, 3)
-    assert converse_rec["schema_miss"] is True
+    assert converse_rec["bad_json"] is True
     assert converse_rec["ignored"] == ["guardrailConfig"]
     assert messages_rec["api"] == "messages"
     assert messages_rec["model"] == "anthropic.claude-sonnet-5-5"

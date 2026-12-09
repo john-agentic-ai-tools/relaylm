@@ -17,7 +17,10 @@ from relaylm.cloud.env import PLACEHOLDER
 
 # Re-created on the way out: signing, length and host belong to the new request.
 _DROP = {"authorization", "x-api-key", "host", "content-length", "connection"}
-_INSTALL = "Install the cloud extra for --target bedrock: pip install 'relaylm[cloud]'."
+_INSTALL = (
+    "Install the cloud extra for --target bedrock: "
+    "uv tool install --reinstall 'relaylm[cloud]'."
+)
 
 
 class Forwarder:

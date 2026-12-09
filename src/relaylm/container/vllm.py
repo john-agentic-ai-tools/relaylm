@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -7,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from relaylm import netproxy
 from relaylm.container.runtime import (
     PullProgress,
     container_args,
@@ -319,7 +321,12 @@ class VLLMManager:
             image=self.image,
             # The network is in the signature so containers from before it was
             # set at start (rootless Podman can't attach them later) get replaced.
-            extra_args=[*user_args, *self._backend_args(specs, gpu), f"net={NETWORK}"],
+            extra_args=[
+                *user_args,
+                *self._backend_args(specs, gpu),
+                f"net={NETWORK}",
+                *filter(None, [netproxy.signature(os.environ)]),
+            ],
         )
 
     def image_exists(self) -> bool:

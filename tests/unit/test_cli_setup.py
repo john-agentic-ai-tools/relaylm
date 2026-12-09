@@ -94,6 +94,24 @@ def test_setup_starts_router_by_default() -> None:
     assert "Router ready at http://127.0.0.1:4000/v1" in result.output
 
 
+def test_setup_warns_loudly_about_plaintext_keys() -> None:
+    # The tests run with no credential manager, as on headless Linux or WSL2.
+    result, _ = _run([], _manager())
+    assert result.exit_code == 0, result.output
+    assert "plain text" in result.stderr
+    assert "relaylm-router" in result.stderr
+
+
+def test_cloud_setup_never_prints_the_router_key() -> None:
+    # Only `cloud run`'s proxy uses it, and it reads the key itself.
+    from relaylm.router.litellm import master_key
+
+    result, _ = _run([], _manager(), cmd=("cloud", "setup", "--yes"))
+    assert result.exit_code == 0, result.output
+    assert master_key() not in result.output
+    assert "API key for the router" not in result.output
+
+
 def test_setup_router_none_removes_router_and_uses_vllm() -> None:
     router = _router()
     result, _ = _run(["--router", "none", "--port", "9000"], _manager(), router=router)
@@ -498,7 +516,7 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
     assert overrides.tensor_parallel_size == 2
     assert start.call_args.kwargs == {"host": "0.0.0.0", "workers": 8, "team": True}
     # Autoconfig is for developer machines, not the shared server.
-    assert "agents" not in result.output
+    assert "agents" not in result.stdout  # the summary; warnings go to stderr
     saved = load_config()
     assert saved["mode"] == "team"
     assert saved["install"] == "container"
@@ -549,3 +567,14 @@ def test_native_rerun_counts_running_vllm_share_as_free(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     vllm_args = install.call_args.args[0]
     assert vllm_args[vllm_args.index("--model") + 1] == "Qwen/Qwen3-32B"
+
+
+def test_providers_add_warns_that_a_typed_key_is_in_shell_history() -> None:
+    save_config({})
+    with patch("relaylm.cli.app.os.isatty", return_value=True):
+        result = runner.invoke(
+            app, ["providers", "add", "anthropic", "--key", "sk-typed", "--yes"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "shell history" in result.stderr
+    assert "plain text" in result.stderr  # and where the key went

@@ -31,7 +31,10 @@ def git_info() -> tuple[str, bool] | None:
     """Return ``(short_sha, dirty)`` when the package lives inside a git
     working tree, else ``None``.
     """
-    pkg_dir = str(package_path())
+    pkg = package_path()
+    if "site-packages" in pkg.parts:
+        return None  # an installed copy: any repo around it is another project's
+    pkg_dir = str(pkg)
     try:
         sha = subprocess.run(
             ["git", "-C", pkg_dir, "rev-parse", "--short", "HEAD"],

@@ -27,6 +27,16 @@ def test_render_names_version_and_six_steps_in_order() -> None:
         assert api in text
 
 
+def test_render_covers_what_a_real_project_needed() -> None:
+    # Gaps a coding agent hit wiring up a real project with 0.4.0.
+    text = render()
+    assert "every Bedrock model id" in text  # which ids run locally
+    assert "ask the developer to run `relaylm cloud setup`" in text
+    assert f"relaylm=={package_version()}" in text  # CI install, pinned
+    assert "AWS_REGION" in text  # app-read variables are not set for it
+    assert "stub" in text  # docs show the command that makes real calls
+
+
 def test_rendered_text_passes_check(tmp_path: Path) -> None:
     path = tmp_path / "AGENTS.md"
     path.write_text(render())

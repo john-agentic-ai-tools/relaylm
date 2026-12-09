@@ -43,8 +43,10 @@ Copy the router API key it prints (`API key for the router: sk-...`). Run
 ## 2. Add Anthropic as the cloud provider
 
 ```bash
-relaylm providers add anthropic --key sk-ant-...
+relaylm providers add anthropic
 ```
+
+Paste the key when prompted.
 
 Complex prompts go to `claude-sonnet-5-5`. To pick another model, add for
 example `--model claude-opus-5-5`. The router restarts with the new

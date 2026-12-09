@@ -22,20 +22,22 @@ RelayLM auto-detects your hardware (RAM, CPU, GPU), selects appropriate models f
 
 ## Install
 
-```bash
-pip install relaylm
-```
-
-Or with uv:
+RelayLM is a command-line tool. Install it with
+[uv](https://docs.astral.sh/uv/getting-started/installation/), which gives it
+its own virtual environment instead of your system Python:
 
 ```bash
 uv tool install relaylm
 ```
 
+Add the `cloud` extra for the [local cloud stack](docs/guide.md#local-cloud-stack)'s
+`--target bedrock`: `uv tool install 'relaylm[cloud]'`. Upgrade with
+`uv tool upgrade relaylm`.
+
 Or from source:
 
 ```bash
-pip install git+https://github.com/john-agentic-ai-tools/relaylm.git
+uv tool install git+https://github.com/john-agentic-ai-tools/relaylm.git
 ```
 
 Or run straight from a local checkout, without installing:
@@ -71,6 +73,10 @@ Pass `--router none` to skip the router and use the model server directly on por
 On first run, RelayLM prints which model it selected and the memory
 breakdown it computed — see [Backends](docs/guide.md#backends) and
 [Auto-Sizing](docs/guide.md#auto-sizing).
+
+RelayLM doesn't start again by itself after a reboot or crash. Run
+`relaylm setup --yes` again: it reuses your settings, downloaded models and
+router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)).
 
 ## Next Steps
 

@@ -188,7 +188,7 @@ class TestResponse:
             "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16},
             "metrics": {"latencyMs": 42},
         }
-        assert reply.schema_miss is False
+        assert reply.bad_json is False
 
     def test_tool_call_reply(self) -> None:
         call = {
@@ -233,14 +233,14 @@ class TestResponse:
         reply = converse.from_openai(completion, latency_ms=1)
         assert reply.body["stopReason"] == stop_reason
 
-    def test_unparseable_structured_reply_is_a_schema_miss(self) -> None:
+    def test_unparseable_structured_reply_is_bad_json(self) -> None:
         completion = _completion({"role": "assistant", "content": "not json"})
         reply = converse.from_openai(completion, latency_ms=1, structured=True)
         # Returned as produced, so the app's own validation fails as in production.
         assert reply.body["output"]["message"]["content"] == [{"text": "not json"}]
-        assert reply.schema_miss is True
+        assert reply.bad_json is True
 
-    def test_unparseable_tool_arguments_are_a_schema_miss(self) -> None:
+    def test_unparseable_tool_arguments_are_bad_json(self) -> None:
         call = {
             "id": "c",
             "type": "function",
@@ -251,4 +251,4 @@ class TestResponse:
         )
         reply = converse.from_openai(completion, latency_ms=1)
         assert reply.body["output"]["message"]["content"][0]["toolUse"]["input"] == {}
-        assert reply.schema_miss is True
+        assert reply.bad_json is True

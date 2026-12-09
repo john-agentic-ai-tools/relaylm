@@ -10,6 +10,7 @@
 - [Agent Configuration](#agent-configuration)
 - [Local Cloud Stack](#local-cloud-stack)
 - [Configuration Management](#configuration-management)
+- [Managing Secrets](#managing-secrets)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -61,22 +62,27 @@ when the Windows-side NVIDIA CUDA on WSL driver is installed.
 
 ## Installation
 
-### Via pip (recommended)
+### Via uv (recommended)
 
-```bash
-pip install relaylm
-```
-
-### Via uv
+[Install uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 
 ```bash
 uv tool install relaylm
 ```
 
+uv gives RelayLM its own virtual environment and puts the `relaylm` command
+on your PATH, so nothing is installed into your system Python. Upgrade with
+`uv tool upgrade relaylm`. For the [local cloud stack](#local-cloud-stack)'s
+`--target bedrock`, install the `cloud` extra:
+`uv tool install 'relaylm[cloud]'`.
+
+[pipx](https://pipx.pypa.io/) works the same way: `pipx install relaylm`.
+Avoid a bare `pip install relaylm` into your system Python.
+
 ### From source
 
 ```bash
-pip install git+https://github.com/john-agentic-ai-tools/relaylm.git
+uv tool install git+https://github.com/john-agentic-ai-tools/relaylm.git
 ```
 
 ### Verify installation
@@ -107,10 +113,11 @@ Linux distro on Windows 10 22H2+ or Windows 11.
      (Settings → Resources → WSL Integration).
    - *Alternative*: install Podman inside the distro: `sudo apt install podman`.
 
-3. **Install RelayLM inside the distro**:
+3. **Install RelayLM inside the distro**, with
+   [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
    ```bash
-   pip install relaylm
+   uv tool install relaylm
    ```
 
 4. **GPU passthrough (optional)**: install the
@@ -205,6 +212,10 @@ This runs in non-interactive mode and:
 
 After completion, your router is available at `http://127.0.0.1:4000/v1`
 (or vLLM directly at `http://127.0.0.1:8000/v1` with `--router none`).
+
+RelayLM does not start again by itself after a reboot or crash: run
+`relaylm setup --yes` again. See
+[After a Reboot or Crash](#after-a-reboot-or-crash).
 
 ### Setup Options
 
@@ -351,7 +362,9 @@ What changes compared with a developer setup:
 Face token), and the `relaylm-vllm` and `relaylm-litellm` units. Services run
 as the `relaylm` system user, with the model cache in
 `/var/lib/relaylm/hf`. It needs the NVIDIA driver already installed.
-Running setup again changes nothing unless the settings changed. Logs:
+The services start at boot and restart after a crash, so a reboot needs
+nothing from you. Running setup again changes nothing unless the settings
+changed. Logs:
 `journalctl -u relaylm-vllm`. After `relaylm providers add`, run setup
 again to apply the new key.
 
@@ -415,6 +428,50 @@ report it) or you have a specific workload in mind, you can override:
 Changing any of these tuning flags recreates the running container
 (RelayLM detects the configuration drift and stops + restarts vLLM with
 the new flags).
+
+### Behind a Proxy
+
+Where the internet is reached only through a proxy, set the standard
+variables before running RelayLM:
+
+```bash
+export HTTPS_PROXY=http://proxy.corp.example:3128
+export HTTP_PROXY=http://proxy.corp.example:3128
+export NO_PROXY=.corp.example     # internal hosts, such as a team server
+```
+
+RelayLM honours them everywhere it reaches the internet:
+
+- **Its own calls**, such as the Hugging Face access check and the Bedrock
+  forwarding of `cloud run --target bedrock`, go through the proxy.
+- **The model and router containers** get the variables, so model downloads
+  and calls to cloud providers go through the proxy. The router still
+  reaches the model container directly.
+- **Native team services** (`--native`) get them in their environment files.
+
+Calls to RelayLM's own parts never go through the proxy: RelayLM adds
+`localhost`, `127.0.0.1` and `::1` to `NO_PROXY`, for itself and for the app
+under `relaylm cloud run`, whose SDK must reach the local proxy directly.
+`relaylm cloud env` prints that `NO_PROXY` too. Setting or changing a proxy
+replaces the running containers on the next `relaylm setup`.
+
+Two things RelayLM doesn't configure:
+
+- **Image pulls** use the container runtime's own proxy settings. Podman
+  reads these variables. Docker Desktop has a proxy page in its settings;
+  Docker Engine on Linux needs `HTTP_PROXY` and `HTTPS_PROXY` in a systemd
+  drop-in for `docker.service`.
+- **A proxy that inspects TLS** needs your company's CA certificate trusted
+  by Python and inside the containers; RelayLM doesn't install it.
+
+With `--native`, `sudo` drops the proxy variables unless you keep them:
+
+```bash
+sudo --preserve-env=HTTPS_PROXY,HTTP_PROXY,NO_PROXY relaylm setup --team --native --yes
+```
+
+A later run without them keeps the proxy saved in `/etc/relaylm/env` and
+`/etc/relaylm/vllm.env`; edit those files to remove it.
 
 ### Hugging Face Token (optional)
 
@@ -480,35 +537,29 @@ RelayLM supports external AI providers as fallback or primary inference sources.
 
 ### Adding a Provider
 
-```bash
-relaylm providers add anthropic --key sk-ant-...
-```
-
-Or for OpenAI:
-
-```bash
-relaylm providers add openai --key sk-...
-```
-
-### Interactive Mode
-
-If you omit `--key`, you will be prompted securely:
+RelayLM prompts for the key without showing it, which keeps it out of your
+shell history:
 
 ```bash
 relaylm providers add anthropic
 Enter anthropic API key:
 ```
 
+Or for OpenAI: `relaylm providers add openai`.
+
 ### Custom API Base URL
 
 ```bash
-relaylm providers add openai --key sk-... --base-url https://custom.example.com/v1
+relaylm providers add openai --base-url https://custom.example.com/v1
 ```
 
 ### Skip Confirmation
 
+`--yes` doesn't prompt, so pass the key with `--key`, from a secrets tool
+rather than typed:
+
 ```bash
-relaylm providers add anthropic --key sk-ant-... --yes
+relaylm providers add anthropic --key "$ANTHROPIC_API_KEY" --yes
 ```
 
 ### Choose the Cloud Model
@@ -517,7 +568,7 @@ Complex prompts go to `claude-sonnet-5-5` (Anthropic) or `gpt-5.6-sol`
 (OpenAI) by default. Pick another with `--model`:
 
 ```bash
-relaylm providers add anthropic --key sk-ant-... --model claude-opus-5-5
+relaylm providers add anthropic --model claude-opus-5-5
 ```
 
 Adding a provider updates a running router automatically.
@@ -643,7 +694,12 @@ RelayLM, and nothing about RelayLM goes into your app's code or repo.
 | Mantle Messages | Anthropic SDK `AnthropicBedrockMantle` | Yes |
 | Mantle OpenAI-compatible | OpenAI SDK | Yes, with `--openai` |
 
-Every Bedrock model id goes to the one local model. Streaming
+Every Bedrock model id goes to the one local model, often a small one (for
+example Qwen3-4B) that may not follow a complex JSON schema or length limit
+that the real Bedrock models follow. Use `local` to check that the plumbing
+and prompts work, and `--target bedrock` to check the model's behaviour: a
+failure on `local` where the model broke your app's schema says little about
+Bedrock. Streaming
 (`ConverseStream`), `InvokeModel`, agents and knowledge bases are not served,
 and images and documents are rejected; each fails with a clear "not
 supported by the RelayLM local stack" error rather than a wrong answer.
@@ -656,10 +712,26 @@ points, are ignored and logged.
 relaylm cloud setup
 ```
 
-This starts the local model and the router like `relaylm setup`, but leaves
-your coding agents' config alone. If they are already running, it reuses
-them. For `--target bedrock`, also install the cloud extra:
-`pip install 'relaylm[cloud]'`.
+This starts the local model and the router like `relaylm setup`, on the
+ports you set up before, but leaves your coding agents' config alone. If
+RelayLM is already running, it uses that and starts nothing. On a
+[team server](#team-mode) that is stopped, it refuses rather than turn the
+server into a single-user setup: restart it with `relaylm setup --team`.
+For `--target bedrock`, also install the cloud extra:
+`uv tool install --reinstall 'relaylm[cloud]'`.
+
+**On a team that shares a RelayLM server**, point the stack at it instead of
+running a model on your machine:
+
+```bash
+relaylm cloud setup --server http://gpu01:4000/v1
+```
+
+Use the URL and key that `relaylm setup --team` printed. RelayLM checks that
+the server answers and accepts the key, keeps the key in your keychain, and
+from then on `cloud run` and `cloud serve` send the local target's calls to
+that server. The proxy still listens only on your machine. Run
+`relaylm cloud setup` without `--server` to switch back to a local model.
 
 ### Run your tests on a target
 
@@ -671,7 +743,17 @@ relaylm cloud run --target bedrock -- pytest -q
 relaylm cloud run --target direct -- pytest -q
 ```
 
-- **`local`** (default): the local model answers. No AWS credentials needed.
+- **`local`** (default): the local model answers. No AWS credentials needed:
+  when botocore could find none, RelayLM sets placeholder
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_REGION` if no
+  region is set. That covers no keys, no default profile, and a profile in
+  use (`AWS_DEFAULT_PROFILE`, then `AWS_PROFILE`, else the default) whose SSO
+  login has expired and can't be refreshed. RelayLM decides this from the cached login in `~/.aws/sso/cache`,
+  without logging in or making a network call. Your app's other AWS clients
+  get the placeholders too, but those had no credentials to lose. With working
+  credentials (environment keys, a profile with keys, a role or a
+  credential process, or an SSO login that is live or can refresh), RelayLM
+  sets none.
 - **`bedrock`**: each call is forwarded to AWS, re-signed with your own
   session (`AWS_BEARER_TOKEN_BEDROCK` if set, otherwise your profile or SSO
   login). If your session has expired, the app gets Bedrock's own error;
@@ -683,7 +765,7 @@ relaylm cloud run --target direct -- pytest -q
 RelayLM sets the SDKs' standard endpoint variables
 (`AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `ANTHROPIC_BEDROCK_MANTLE_BASE_URL`, and
 `OPENAI_BASE_URL` with `--openai`) for that one process only. Your app's other
-AWS calls (S3, DynamoDB) are untouched. Your app must not set these endpoints
+AWS calls (S3, DynamoDB) keep your credentials and endpoints. Your app must not set these endpoints
 itself; a client built without an explicit endpoint reads them already.
 
 Add `--openai` when the app uses Bedrock's OpenAI-compatible API. Add
@@ -732,8 +814,11 @@ placeholder keys are accepted by no cloud.
 Every call through `local` or `bedrock` is logged to
 `~/.config/relaylm/cloud/calls.jsonl`: requested and served model, tokens,
 latency, stop reason, ignored settings, and whether a structured-output
-reply failed to parse as JSON (a schema miss). `cloud run` prints a one-line
-summary when the command ends.
+reply failed to parse as JSON (`bad_json`). RelayLM doesn't check the reply
+against the schema: valid JSON that breaks it is for your app's own checks to
+catch. `cloud run` prints a one-line summary when the command ends, naming
+the model that served the run; if the command fails before any model call,
+the summary says so with its exit code.
 
 ```bash
 relaylm cloud log                  # summary of the last run, per model
@@ -818,7 +903,116 @@ See the [Configuration Reference](config.md) for a complete description of all c
 
 ---
 
+## Managing Secrets
+
+Coding agents run commands and read files as you. Anything your user account
+can read, an agent can read too, and it may end up in a prompt sent to a
+model or in a file the agent writes. These practices keep RelayLM's keys,
+and your others, out of reach.
+
+### Where RelayLM keeps secrets
+
+| Secret | Where |
+| --- | --- |
+| Cloud provider keys (`relaylm providers add`) | The system credential manager |
+| Router API key (service `relaylm-router`) | The credential manager, and the agent config files that `autoconfig` writes, because the agent sends it |
+| Shared team server key (`cloud setup --server`) | The credential manager (service `relaylm-team-server`) |
+| Hugging Face token | `HF_TOKEN` in your environment; with `--native`, `/etc/relaylm/vllm.env` (root only) |
+| Native team services' keys | `/etc/relaylm/env` (root only) |
+
+The credential manager is macOS Keychain, Windows Credential Manager, or a
+Secret Service keyring on Linux (GNOME Keyring or KWallet). When none works,
+as on most headless Linux machines and in WSL2, RelayLM keeps the keys in
+owner-only files under `~/.config/relaylm/secrets/`. It then prints a
+yellow warning listing those files after `setup`, `cloud setup`,
+`providers add`, `autoconfig` and `info`. Once a credential manager works,
+the next of those commands moves the keys into it and deletes the files.
+
+A credential manager keeps keys out of plain files, backups, `grep` and
+accidental commits. It doesn't stop a program that runs as you from asking
+for a key: an unlocked Linux keyring answers without a prompt. Limit what
+your agents may run as well.
+
+### Best practices
+
+- **Use a credential manager.** On a headless Linux machine or in WSL2, set
+  up a Secret Service keyring. If you can't, keep the agent away from
+  `~/.config/relaylm/secrets/` (see the next item).
+- **Deny your agents access to secret files.** In Claude Code, add deny
+  rules to `.claude/settings.json` or `~/.claude/settings.json`:
+
+  ```json
+  {
+    "permissions": {
+      "deny": [
+        "Read(~/.config/relaylm/secrets/**)",
+        "Read(~/.aws/**)",
+        "Read(./.env)",
+        "Read(./.env.*)"
+      ]
+    }
+  }
+  ```
+
+  These rules cover Claude Code's file tools. Shell commands such as `cat`
+  need its sandbox, or an approval prompt for each command. Other agents
+  have similar permission settings.
+- **Don't type keys on the command line.** `relaylm providers add anthropic`
+  without `--key` prompts for the key, which keeps it out of your shell
+  history. RelayLM warns when a key is typed with `--key`. If that happened,
+  delete the history entry and rotate the key.
+- **Keep keys out of your environment and shell profile** where you can.
+  Every process you start inherits them, agents included. Prefer the
+  credential manager, or a secrets tool that injects a key into one command.
+- **Keep keys out of projects.** Don't commit `.env` files with real keys,
+  and add a secret scanner (for example gitleaks) to pre-commit.
+  `relaylm cloud check` finds only RelayLM's own settings, not secrets.
+- **Prefer short-lived credentials.** Use AWS SSO rather than long-lived
+  access keys. The local cloud stack's `local` target needs no AWS
+  credentials at all.
+- **Limit what a leaked key can do.** Give each machine its own provider
+  key, set a spending limit on it, and rotate it: run
+  `relaylm providers add` again with the new key.
+- **On a team, keep cloud keys on the server.** With
+  [team mode](#team-mode), provider keys stay on the shared server, and
+  developers hold only the router key.
+
+---
+
 ## Troubleshooting
+
+### After a Reboot or Crash
+
+**Symptom**: after a restart, your agent or `relaylm cloud run` can't reach
+the router (`Connection refused`, or "router is not answering").
+
+**Cause**: RelayLM's containers don't restart by themselves. They stay
+stopped after a reboot, a crash, or a container runtime restart.
+
+**Solution**: make sure the container runtime is running (on Windows, start
+Docker Desktop), then run setup again:
+
+```bash
+relaylm setup --yes          # developer machine
+relaylm cloud setup --yes    # if you use only the local cloud stack
+relaylm setup --team --yes   # team server installed with containers
+```
+
+Setup starts new containers with your saved settings:
+
+- **Model files**: they are cached in `~/.cache/huggingface`, so nothing is
+  downloaded again.
+- **Router API key**: it is kept in your keychain, so your agents keep
+  working with the key they have.
+- **Agent config**: it isn't changed.
+
+Until setup runs, agents pointed at the router fail, so start it before you
+start your agent. More GPU memory is often free after a reboot, so setup may
+switch to a bigger model that now fits. If it does, the first start includes
+that model's download.
+
+A team server installed with `--native` needs nothing: its systemd services
+start at boot and restart after a crash.
 
 ### Container Runtime Not Found
 
@@ -857,7 +1051,7 @@ relaylm providers list-cmd
 If a provider shows "no key", re-add it:
 
 ```bash
-relaylm providers add anthropic --key sk-ant-...
+relaylm providers add anthropic
 ```
 
 ### Port Already in Use
@@ -909,6 +1103,6 @@ needs at a usable context length.
 
 - Free up VRAM on the host (close other GPU-using apps) and re-run.
 - Configure a cloud provider so requests are proxied to Anthropic or
-  OpenAI: `relaylm providers add anthropic --key sk-ant-...`.
+  OpenAI: `relaylm providers add anthropic`.
 - If you know your card can handle a specific model, pass it explicitly:
   `relaylm setup --models someone/Foo-7B` (heuristic sizing applies).

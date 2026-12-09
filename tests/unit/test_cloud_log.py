@@ -4,7 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from relaylm.cloud.log import CallLog, load_prices, read, render, summarize
+from relaylm.cloud.log import (
+    CallLog,
+    load_prices,
+    one_line,
+    read,
+    render,
+    summarize,
+)
 
 
 def _converse_reply(text: str = '{"a": 1}') -> bytes:
@@ -32,15 +39,15 @@ class TestSummarize:
             "input_tokens": 10,
             "output_tokens": 4,
             "stop": "end_turn",
-            "schema_miss": False,
+            "bad_json": False,
             "error": None,
         }
 
-    def test_converse_schema_miss(self) -> None:
+    def test_converse_bad_json(self) -> None:
         rec = summarize(
             "converse", "m", SCHEMA_REQUEST, 200, _converse_reply("nope"), {}
         )
-        assert rec["schema_miss"] is True
+        assert rec["bad_json"] is True
 
     def test_messages(self) -> None:
         request = {
@@ -55,7 +62,7 @@ class TestSummarize:
         rec = summarize("messages", None, request, 200, json.dumps(reply).encode(), {})
         assert rec["model"] == "anthropic.claude-sonnet-5-5"
         assert (rec["input_tokens"], rec["output_tokens"]) == (7, 2)
-        assert rec["schema_miss"] is True
+        assert rec["bad_json"] is True
 
     def test_openai(self) -> None:
         request = {"model": "gpt", "response_format": {"type": "json_schema"}}
@@ -64,7 +71,7 @@ class TestSummarize:
             "usage": {"prompt_tokens": 3, "completion_tokens": 1},
         }
         rec = summarize("openai", None, request, 200, json.dumps(reply).encode(), {})
-        assert (rec["input_tokens"], rec["stop"], rec["schema_miss"]) == (
+        assert (rec["input_tokens"], rec["stop"], rec["bad_json"]) == (
             3,
             "stop",
             False,
@@ -130,13 +137,13 @@ def _records() -> list[dict]:
     return [
         {**base, "target": "local", "api": "converse", "model": "deepseek.v3.2",
          "input_tokens": 1000, "output_tokens": 500, "latency_ms": 100,
-         "stop": "end_turn", "schema_miss": False},
+         "stop": "end_turn", "bad_json": False},
         {**base, "target": "local", "api": "converse", "model": "deepseek.v3.2",
          "input_tokens": 1000, "output_tokens": 500, "latency_ms": 300,
-         "stop": "end_turn", "schema_miss": True},
+         "stop": "end_turn", "bad_json": True},
         {**base, "target": "local", "api": "messages", "model": "claude",
          "input_tokens": 10, "output_tokens": 5, "latency_ms": 50,
-         "stop": "end_turn", "schema_miss": False},
+         "stop": "end_turn", "bad_json": False},
     ]  # fmt: skip
 
 
@@ -146,7 +153,7 @@ def test_render_summary_with_costs(tmp_path: Path) -> None:
     text = render(_records(), load_prices(path))
     assert "deepseek.v3.2" in text
     assert "2 calls" in text
-    assert "1 schema miss" in text
+    assert "1 bad JSON" in text
     assert "$3.09" in text  # (2 x 1000 x 0.62 + 2 x 500 x 1.85) / 1000
     assert "cost unknown" in text  # claude has no price: unknown, never $0
 
@@ -155,3 +162,35 @@ def test_render_without_prices_shows_no_cost() -> None:
     text = render(_records(), None)
     assert "$" not in text
     assert "3 calls" in text  # the total line
+
+
+def test_valid_json_that_breaks_the_schema_is_not_flagged() -> None:
+    # Only parsing is checked: the field's name must not promise more.
+    rec = summarize(
+        "converse", "m", SCHEMA_REQUEST, 200, _converse_reply('{"a": "x"}'), {}
+    )
+    assert rec["bad_json"] is False
+    assert "schema_miss" not in rec
+
+
+def _log(records: list[dict]) -> CallLog:
+    log = CallLog(Path("unused"), run="r1", target="local", served="Qwen/Qwen3-4B")
+    log.records.extend(records)
+    return log
+
+
+def test_one_line_blames_the_command_when_it_failed() -> None:
+    text = one_line(_log([]), exit_code=1)
+    assert "exited with code 1" in text
+    assert "SDK" not in text
+
+
+def test_one_line_suspects_the_sdk_when_the_command_succeeded() -> None:
+    text = one_line(_log([]), exit_code=0)
+    assert "AWS_ENDPOINT_URL_BEDROCK_RUNTIME" in text
+
+
+def test_one_line_names_the_served_model() -> None:
+    text = one_line(_log(_records()), exit_code=0)
+    assert "Qwen/Qwen3-4B" in text
+    assert "1 bad JSON" in text

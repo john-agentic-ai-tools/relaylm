@@ -25,7 +25,7 @@ _STOP = {"length": "max_tokens", "content_filter": "content_filtered"}
 @dataclass(frozen=True)
 class Reply:
     body: dict[str, Any]
-    schema_miss: bool  # structured output that isn't JSON
+    bad_json: bool  # structured output that isn't JSON
 
 
 def _texts(

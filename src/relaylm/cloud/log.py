@@ -1,8 +1,9 @@
 """The call log: one JSON line per model call the proxy handled (FR-010).
 
 Records hold the requested model, target, tokens, latency, stop reason, a
-schema-miss flag, ignored settings and the error code; prompt and reply text
-only with capture on. `relaylm cloud log` summarizes a run, with estimated
+bad-JSON flag (structured output that doesn't parse: the schema itself is not
+checked), ignored settings and the error code; prompt and reply text only with
+capture on. `relaylm cloud log` summarizes a run, with estimated
 Bedrock cost when the developer supplies a price file (FR-014).
 """
 
@@ -101,7 +102,7 @@ def summarize(
         "input_tokens": inp,
         "output_tokens": out,
         "stop": stop,
-        "schema_miss": miss,
+        "bad_json": miss,
         "error": _error(status, reply, headers),
     }
 
@@ -204,7 +205,7 @@ def render(
             flags = " ".join(
                 f
                 for f, on in (
-                    ("schema-miss", r.get("schema_miss")),
+                    ("bad-json", r.get("bad_json")),
                     (f"error={r.get('error')}", r.get("error")),
                     ("ignored=" + ",".join(r.get("ignored", [])), r.get("ignored")),
                 )
@@ -230,8 +231,8 @@ def render(
             f"{inp} in / {out} out tokens",
             f"avg {avg} ms",
         ]
-        if misses := sum(1 for r in rows if r.get("schema_miss")):
-            parts.append(_plural(misses, "schema miss"))
+        if misses := sum(1 for r in rows if r.get("bad_json")):
+            parts.append(f"{misses} bad JSON")
         if errors := sum(1 for r in rows if r.get("error")):
             parts.append(_plural(errors, "error"))
         if prices is not None:
@@ -243,9 +244,14 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-def one_line(log: CallLog) -> str:
+def one_line(log: CallLog, exit_code: int = 0) -> str:
     """What a run did, printed when `cloud run` finishes."""
     rows = log.records
+    if not rows and exit_code:
+        return (
+            f"RelayLM: the command exited with code {exit_code} before making "
+            f"any model call (run {log.run})."
+        )
     if not rows:
         return (
             f"RelayLM: no model calls were routed (run {log.run}). Does the app's "
@@ -257,13 +263,15 @@ def one_line(log: CallLog) -> str:
     extras = [
         _plural(n, word)
         for n, word in (
-            (sum(1 for r in rows if r.get("schema_miss")), "schema miss"),
+            (sum(1 for r in rows if r.get("bad_json")), "bad JSON"),
             (sum(1 for r in rows if r.get("error")), "error"),
         )
         if n
     ]
+    served = f", served by {log.served}" if log.target == "local" and log.served else ""
     return (
-        f"RelayLM ({log.target}): {_plural(len(rows), 'call')}, {inp} in / {out} "
+        f"RelayLM ({log.target}{served}): {_plural(len(rows), 'call')}, "
+        f"{inp} in / {out} "
         f"out tokens{''.join(', ' + e for e in extras)}. "
         f"Details: relaylm cloud log --run {log.run}"
     )

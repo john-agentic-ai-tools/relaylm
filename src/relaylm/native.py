@@ -17,6 +17,8 @@ from typing import Any
 
 import yaml
 
+from relaylm import netproxy
+from relaylm.netproxy import proxy_env
 from relaylm.router.litellm import LOOPBACK, ROUTER_IMAGE, local_host
 
 USER = "relaylm"
@@ -261,8 +263,12 @@ def install(
 
     # vLLM only needs the Hugging Face token: a new cloud key must not
     # restart it (minutes of model loading for the whole team).
-    vllm_env = {k: v for k, v in env.items() if k == "HF_TOKEN"}
-    router_env = {k: v for k, v in env.items() if k != "HF_TOKEN"}
+    # sudo drops proxy variables unless preserved: keep last time's then.
+    proxy = proxy_env(os.environ) or {
+        k: v for k in netproxy.NAMES if (v := saved_env(k))
+    }
+    vllm_env = {k: v for k, v in env.items() if k == "HF_TOKEN"} | proxy
+    router_env = {k: v for k, v in env.items() if k != "HF_TOKEN"} | proxy
     vllm_env_changed = _write(ETC / "vllm.env", env_file(vllm_env), 0o600)
     env_changed = _write(ETC / "env", env_file(router_env), 0o600)
     cfg_changed = _write(
