@@ -61,9 +61,10 @@ OpenRouter's base URL:
 ```bash
 relaylm providers add openai \
   --base-url https://openrouter.ai/api/v1 \
-  --model google/gemma-4-31b-it:free \
-  --key <your OpenRouter API key>
+  --model google/gemma-4-31b-it:free
 ```
+
+Paste your OpenRouter API key when prompted.
 
 The router restarts with the new provider. Expect `Router updated at
 http://127.0.0.1:4000/v1`.

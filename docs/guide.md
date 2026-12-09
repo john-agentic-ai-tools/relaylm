@@ -10,6 +10,7 @@
 - [Agent Configuration](#agent-configuration)
 - [Local Cloud Stack](#local-cloud-stack)
 - [Configuration Management](#configuration-management)
+- [Managing Secrets](#managing-secrets)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -536,35 +537,29 @@ RelayLM supports external AI providers as fallback or primary inference sources.
 
 ### Adding a Provider
 
-```bash
-relaylm providers add anthropic --key sk-ant-...
-```
-
-Or for OpenAI:
-
-```bash
-relaylm providers add openai --key sk-...
-```
-
-### Interactive Mode
-
-If you omit `--key`, you will be prompted securely:
+RelayLM prompts for the key without showing it, which keeps it out of your
+shell history:
 
 ```bash
 relaylm providers add anthropic
 Enter anthropic API key:
 ```
 
+Or for OpenAI: `relaylm providers add openai`.
+
 ### Custom API Base URL
 
 ```bash
-relaylm providers add openai --key sk-... --base-url https://custom.example.com/v1
+relaylm providers add openai --base-url https://custom.example.com/v1
 ```
 
 ### Skip Confirmation
 
+`--yes` doesn't prompt, so pass the key with `--key`, from a secrets tool
+rather than typed:
+
 ```bash
-relaylm providers add anthropic --key sk-ant-... --yes
+relaylm providers add anthropic --key "$ANTHROPIC_API_KEY" --yes
 ```
 
 ### Choose the Cloud Model
@@ -573,7 +568,7 @@ Complex prompts go to `claude-sonnet-5-5` (Anthropic) or `gpt-5.6-sol`
 (OpenAI) by default. Pick another with `--model`:
 
 ```bash
-relaylm providers add anthropic --key sk-ant-... --model claude-opus-5-5
+relaylm providers add anthropic --model claude-opus-5-5
 ```
 
 Adding a provider updates a running router automatically.
@@ -905,6 +900,82 @@ See the [Configuration Reference](config.md) for a complete description of all c
 
 ---
 
+## Managing Secrets
+
+Coding agents run commands and read files as you. Anything your user account
+can read, an agent can read too, and it may end up in a prompt sent to a
+model or in a file the agent writes. These practices keep RelayLM's keys,
+and your others, out of reach.
+
+### Where RelayLM keeps secrets
+
+| Secret | Where |
+| --- | --- |
+| Cloud provider keys (`relaylm providers add`) | The system credential manager |
+| Router API key (service `relaylm-router`) | The credential manager, and the agent config files that `autoconfig` writes, because the agent sends it |
+| Shared team server key (`cloud setup --server`) | The credential manager (service `relaylm-team-server`) |
+| Hugging Face token | `HF_TOKEN` in your environment; with `--native`, `/etc/relaylm/vllm.env` (root only) |
+| Native team services' keys | `/etc/relaylm/env` (root only) |
+
+The credential manager is macOS Keychain, Windows Credential Manager, or a
+Secret Service keyring on Linux (GNOME Keyring or KWallet). When none works,
+as on most headless Linux machines and in WSL2, RelayLM keeps the keys in
+owner-only files under `~/.config/relaylm/secrets/`. It then prints a
+yellow warning listing those files after `setup`, `cloud setup`,
+`providers add`, `autoconfig` and `info`. Once a credential manager works,
+the next of those commands moves the keys into it and deletes the files.
+
+A credential manager keeps keys out of plain files, backups, `grep` and
+accidental commits. It doesn't stop a program that runs as you from asking
+for a key: an unlocked Linux keyring answers without a prompt. Limit what
+your agents may run as well.
+
+### Best practices
+
+- **Use a credential manager.** On a headless Linux machine or in WSL2, set
+  up a Secret Service keyring. If you can't, keep the agent away from
+  `~/.config/relaylm/secrets/` (see the next item).
+- **Deny your agents access to secret files.** In Claude Code, add deny
+  rules to `.claude/settings.json` or `~/.claude/settings.json`:
+
+  ```json
+  {
+    "permissions": {
+      "deny": [
+        "Read(~/.config/relaylm/secrets/**)",
+        "Read(~/.aws/**)",
+        "Read(./.env)",
+        "Read(./.env.*)"
+      ]
+    }
+  }
+  ```
+
+  These rules cover Claude Code's file tools. Shell commands such as `cat`
+  need its sandbox, or an approval prompt for each command. Other agents
+  have similar permission settings.
+- **Don't type keys on the command line.** `relaylm providers add anthropic`
+  without `--key` prompts for the key, which keeps it out of your shell
+  history. RelayLM warns when a key is typed with `--key`. If that happened,
+  delete the history entry and rotate the key.
+- **Keep keys out of your environment and shell profile** where you can.
+  Every process you start inherits them, agents included. Prefer the
+  credential manager, or a secrets tool that injects a key into one command.
+- **Keep keys out of projects.** Don't commit `.env` files with real keys,
+  and add a secret scanner (for example gitleaks) to pre-commit.
+  `relaylm cloud check` finds only RelayLM's own settings, not secrets.
+- **Prefer short-lived credentials.** Use AWS SSO rather than long-lived
+  access keys. The local cloud stack's `local` target needs no AWS
+  credentials at all.
+- **Limit what a leaked key can do.** Give each machine its own provider
+  key, set a spending limit on it, and rotate it: run
+  `relaylm providers add` again with the new key.
+- **On a team, keep cloud keys on the server.** With
+  [team mode](#team-mode), provider keys stay on the shared server, and
+  developers hold only the router key.
+
+---
+
 ## Troubleshooting
 
 ### After a Reboot or Crash
@@ -977,7 +1048,7 @@ relaylm providers list-cmd
 If a provider shows "no key", re-add it:
 
 ```bash
-relaylm providers add anthropic --key sk-ant-...
+relaylm providers add anthropic
 ```
 
 ### Port Already in Use
@@ -1029,6 +1100,6 @@ needs at a usable context length.
 
 - Free up VRAM on the host (close other GPU-using apps) and re-run.
 - Configure a cloud provider so requests are proxied to Anthropic or
-  OpenAI: `relaylm providers add anthropic --key sk-ant-...`.
+  OpenAI: `relaylm providers add anthropic`.
 - If you know your card can handle a specific model, pass it explicitly:
   `relaylm setup --models someone/Foo-7B` (heuristic sizing applies).

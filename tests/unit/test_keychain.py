@@ -1,3 +1,5 @@
+import pytest
+
 from relaylm.providers.keychain import delete_key, get_key, store_key
 
 TEST_SERVICE = "test-relaylm-unittest"
@@ -27,3 +29,62 @@ class TestKeychainWrapper:
 
     def test_delete_nonexistent_key(self) -> None:
         delete_key("nonexistent-service-xyz")
+
+
+class _Vault:
+    """A working credential manager, for tests."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str], str] = {}
+
+    def set_password(self, service: str, user: str, key: str) -> None:
+        self.items[service, user] = key
+
+    def get_password(self, service: str, user: str) -> str | None:
+        return self.items.get((service, user))
+
+    def delete_password(self, service: str, user: str) -> None:
+        self.items.pop((service, user), None)
+
+
+@pytest.fixture
+def own_dir(tmp_path, monkeypatch) -> None:
+    from relaylm.providers import keychain
+
+    monkeypatch.setattr(keychain, "KEYCHAIN_FALLBACK_DIR", tmp_path / "secrets")
+
+
+def test_without_a_credential_manager_keys_are_listed_as_plaintext(own_dir) -> None:
+    from relaylm.providers import keychain
+
+    store_key(TEST_SERVICE, "k")
+    assert keychain.KEYCHAIN_FALLBACK_DIR / TEST_SERVICE in keychain.plaintext_keys()
+    delete_key(TEST_SERVICE)
+    assert keychain.plaintext_keys() == []
+
+
+def test_plaintext_keys_move_once_a_credential_manager_works(
+    own_dir, monkeypatch
+) -> None:
+    from relaylm.providers import keychain
+
+    store_key(TEST_SERVICE, "k")  # no credential manager: a plaintext file
+    vault = _Vault()
+    monkeypatch.setattr(keychain, "_keyring_module", vault)
+    assert keychain.migrate() == [TEST_SERVICE]
+    assert keychain.plaintext_keys() == []
+    assert get_key(TEST_SERVICE) == "k"
+    delete_key(TEST_SERVICE)
+
+
+def test_warning_names_the_files_and_the_risk_to_agents(own_dir) -> None:
+    from relaylm.providers import keychain
+
+    store_key(TEST_SERVICE, "k")
+    text = keychain.plaintext_warning()
+    assert text is not None
+    assert TEST_SERVICE in text
+    assert "coding agents" in text
+    assert "#managing-secrets" in text
+    delete_key(TEST_SERVICE)
+    assert keychain.plaintext_warning() is None

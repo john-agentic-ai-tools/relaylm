@@ -40,13 +40,23 @@ def _main(
         is_eager=True,
     ),
 ) -> None:
-    import os
-
     from relaylm.netproxy import proxy_env
 
     # Behind a proxy, our calls to the local router and model must not go
     # through it; children (containers, the app under `cloud run`) inherit.
     os.environ.update(proxy_env(os.environ))
+
+
+def _secrets_check() -> None:
+    """Move plaintext keys into a credential manager that now works, and warn
+    visibly about any left in plain text."""
+    from relaylm.providers import keychain
+
+    for name in keychain.migrate():
+        typer.echo(f"Moved the {name} key into the system credential manager.")
+    warning = keychain.plaintext_warning()
+    if warning:
+        typer.secho(warning, fg=typer.colors.YELLOW, bold=True, err=True)
 
 
 _PROGRESS_THROTTLE_SECONDS = 5.0
@@ -789,6 +799,7 @@ def setup(
             typer.echo(
                 "Run `relaylm autoconfig --claude-code` to route Claude Code too."
             )
+    _secrets_check()
 
 
 @providers_app.command()
@@ -824,6 +835,16 @@ def add(
 
     ProviderManager().add_provider(name, resolved_key, base_url, model)
     typer.echo(f"Provider '{name}' configured.")
+    if key is not None and os.isatty(0):  # typed by a person, not a script
+        typer.secho(
+            "WARNING: a key typed with --key stays in your shell history, where "
+            "coding agents can read it. Omit --key to be prompted instead, and "
+            "clear that history entry or rotate the key.",
+            fg=typer.colors.YELLOW,
+            bold=True,
+            err=True,
+        )
+    _secrets_check()
 
     from relaylm.config.loader import load_config, save_config
 
@@ -944,6 +965,7 @@ def info() -> None:
     width = max(len(k) for k in rt)
     for key, val in rt.items():
         typer.echo(f"  {key:<{width}}  {val}")
+    _secrets_check()
 
 
 autoconfig_app = typer.Typer(
@@ -1008,6 +1030,7 @@ def autoconfig(
 
         result = run_autoconfig(**opts)
         typer.echo(result.summary)
+        _secrets_check()
 
     except PermissionError:
         typer.echo(
@@ -1113,6 +1136,7 @@ def cloud_setup(
         if run.router_ready(url):
             typer.echo(f"RelayLM is already running at {url}; using it.")
             typer.echo(_NEXT)
+            _secrets_check()
             return
     if config.get("mode") == "team":
         typer.echo(
@@ -1165,6 +1189,7 @@ def _use_team_server(config: dict[str, Any], url: str) -> None:
         "back to a local model."
     )
     typer.echo(_NEXT)
+    _secrets_check()
 
 
 @cloud_app.command(
