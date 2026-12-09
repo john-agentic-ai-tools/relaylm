@@ -5,6 +5,8 @@ import subprocess
 import time
 from collections.abc import Callable
 
+from relaylm.netproxy import proxy_env
+
 PullProgress = Callable[[int, int, float], None]
 
 
@@ -83,6 +85,9 @@ def run_container(
     if labels:
         for k, v in labels.items():
             cmd.extend(["--label", f"{k}={v}"])
+    # Behind a proxy, model downloads and cloud calls go through it, and
+    # the router still reaches the model container directly.
+    env = {**proxy_env(os.environ, ["relaylm-vllm"]), **(env or {})}
     if env:
         # Pass names only; values travel via the child's environment so
         # secrets like HF_TOKEN never show up in `ps` output.
@@ -96,7 +101,7 @@ def run_container(
         capture_output=True,
         text=True,
         timeout=300,
-        env={**os.environ, **(env or {})},
+        env={**os.environ, **env},
     )
 
 

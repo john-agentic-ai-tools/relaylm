@@ -11,6 +11,10 @@ os.environ["HOME"] = _test_home
 os.environ["USERPROFILE"] = _test_home
 # Keychain calls fail, so keys land in the file fallback under the temp home.
 os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+# A proxy on the machine running the tests would change container signatures.
+for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+    os.environ.pop(_name, None)
+    os.environ.pop(_name.lower(), None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

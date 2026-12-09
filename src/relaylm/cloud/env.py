@@ -13,6 +13,8 @@ import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 
+from relaylm.netproxy import proxy_env
+
 # Searchable, and accepted by no cloud: a leaked setting fails at once (FR-009b).
 KEY_PREFIX = "relaylm-local-"
 PLACEHOLDER = KEY_PREFIX + "placeholder"
@@ -106,6 +108,9 @@ def cloud_env(
         # API-key mode, so the Mantle client never resolves (maybe expired)
         # SSO credentials. A developer's bearer token wins in that client.
         env["ANTHROPIC_AWS_API_KEY"] = PLACEHOLDER
+    if no_proxy := proxy_env(base).get("NO_PROXY"):
+        # The app's SDK must reach the loopback proxy, not the corporate one.
+        env["NO_PROXY"] = env["no_proxy"] = no_proxy
     if openai:
         env["OPENAI_BASE_URL"] = f"{url}/openai/v1"
         if not base.get("OPENAI_API_KEY"):

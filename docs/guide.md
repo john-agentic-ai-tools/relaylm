@@ -428,6 +428,50 @@ Changing any of these tuning flags recreates the running container
 (RelayLM detects the configuration drift and stops + restarts vLLM with
 the new flags).
 
+### Behind a Proxy
+
+Where the internet is reached only through a proxy, set the standard
+variables before running RelayLM:
+
+```bash
+export HTTPS_PROXY=http://proxy.corp.example:3128
+export HTTP_PROXY=http://proxy.corp.example:3128
+export NO_PROXY=.corp.example     # internal hosts, such as a team server
+```
+
+RelayLM honours them everywhere it reaches the internet:
+
+- **Its own calls**, such as the Hugging Face access check and the Bedrock
+  forwarding of `cloud run --target bedrock`, go through the proxy.
+- **The model and router containers** get the variables, so model downloads
+  and calls to cloud providers go through the proxy. The router still
+  reaches the model container directly.
+- **Native team services** (`--native`) get them in their environment files.
+
+Calls to RelayLM's own parts never go through the proxy: RelayLM adds
+`localhost`, `127.0.0.1` and `::1` to `NO_PROXY`, for itself and for the app
+under `relaylm cloud run`, whose SDK must reach the local proxy directly.
+`relaylm cloud env` prints that `NO_PROXY` too. Setting or changing a proxy
+replaces the running containers on the next `relaylm setup`.
+
+Two things RelayLM doesn't configure:
+
+- **Image pulls** use the container runtime's own proxy settings. Podman
+  reads these variables. Docker Desktop has a proxy page in its settings;
+  Docker Engine on Linux needs `HTTP_PROXY` and `HTTPS_PROXY` in a systemd
+  drop-in for `docker.service`.
+- **A proxy that inspects TLS** needs your company's CA certificate trusted
+  by Python and inside the containers; RelayLM doesn't install it.
+
+With `--native`, `sudo` drops the proxy variables unless you keep them:
+
+```bash
+sudo --preserve-env=HTTPS_PROXY,HTTP_PROXY,NO_PROXY relaylm setup --team --native --yes
+```
+
+A later run without them keeps the proxy saved in `/etc/relaylm/env` and
+`/etc/relaylm/vllm.env`; edit those files to remove it.
+
 ### Hugging Face Token (optional)
 
 vLLM downloads model weights from the Hugging Face Hub. Anonymous downloads

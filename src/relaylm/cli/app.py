@@ -40,7 +40,13 @@ def _main(
         is_eager=True,
     ),
 ) -> None:
-    pass
+    import os
+
+    from relaylm.netproxy import proxy_env
+
+    # Behind a proxy, our calls to the local router and model must not go
+    # through it; children (containers, the app under `cloud run`) inherit.
+    os.environ.update(proxy_env(os.environ))
 
 
 _PROGRESS_THROTTLE_SECONDS = 5.0
