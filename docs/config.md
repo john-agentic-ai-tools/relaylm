@@ -63,6 +63,7 @@ providers:
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
 | `providers.{name}.keychain_service` | string | yes | Keychain service name for API key |
 | `providers.{name}.model` | string | no | Cloud model that complex prompts are routed to |
+| `cloud.server` | string | no | Shared team server the local cloud stack uses, set by `relaylm cloud setup --server`; its key is in the keychain (service `relaylm-team-server`) |
 | `agents.{name}.config_file` | string | no | Agent config file that autoconfig wrote the router into |
 | `agents.{name}.backup_file` | string | no | Copy of that file from before RelayLM changed it; `autoconfig revert` restores it |
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
@@ -136,7 +137,7 @@ files instead. See [Local Cloud Stack](guide.md#local-cloud-stack) for usage.
 
 | Command | Reads or writes |
 |---------|-----------------|
-| `relaylm cloud setup` | Writes `config.yml` like `relaylm setup`, without the `agents` entries |
+| `relaylm cloud setup` | Writes `config.yml` like `relaylm setup`, without the `agents` entries. With `--server`, writes only `cloud.server` and stores the key in the keychain; without it, removes `cloud.server` |
 | `relaylm cloud run`, `relaylm cloud serve` | Append one JSON line per call to `~/.config/relaylm/cloud/calls.jsonl` (no rotation: delete it to start over) |
 | `relaylm cloud log --prices FILE` | Reads a price file you write (format below) |
 | `relaylm cloud instructions --write FILE` | Writes one marked section into `FILE` |

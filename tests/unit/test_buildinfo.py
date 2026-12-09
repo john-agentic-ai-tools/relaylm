@@ -63,6 +63,13 @@ class TestGitInfo:
         )
         assert _buildinfo.git_info() is None
 
+    def test_returns_none_for_an_installed_copy(self, monkeypatch, tmp_path):
+        # Installed into another project's .venv: that repo's commit isn't ours.
+        pkg = tmp_path / ".venv" / "Lib" / "site-packages" / "relaylm"
+        monkeypatch.setattr(_buildinfo, "package_path", lambda: pkg)
+        monkeypatch.setattr(_buildinfo.subprocess, "run", _stub_git("abc1234", False))
+        assert _buildinfo.git_info() is None
+
 
 class TestVersionString:
     def test_includes_sha_when_clean(self, monkeypatch):

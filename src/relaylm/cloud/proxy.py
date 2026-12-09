@@ -96,15 +96,15 @@ class Proxy:
         started: float,
         *,
         ignored: list[str] | None = None,
-        schema_miss: bool | None = None,
+        bad_json: bool | None = None,
     ) -> None:
         if self.log is None:
             return
         api, model = _describe(path)
         request = _parse(raw)
         fields = summarize(api, model, request, status, reply, headers)
-        if schema_miss is not None:
-            fields["schema_miss"] = schema_miss  # the translator knows better
+        if bad_json is not None:
+            fields["bad_json"] = bad_json  # the translator knows better
         latency = int((time.monotonic() - started) * 1000)
         self.log.write(
             fields, latency_ms=latency, ignored=ignored, request=raw, reply=reply
@@ -134,7 +134,10 @@ class Proxy:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 ctype = resp.headers.get("Content-Type", "application/json")
-                return resp.status, resp.read(), ctype
+                reply = resp.read()
+                if path.endswith("/messages") and b"cache_control" not in raw:
+                    reply = _uncached(reply)
+                return resp.status, reply, ctype
         except urllib.error.HTTPError as exc:
             ctype = exc.headers.get("Content-Type", "application/json")
             return exc.code, exc.read(), ctype
@@ -166,6 +169,26 @@ class Proxy:
                 "ServiceUnavailableException",
                 "RelayLM's router is not reachable. Is `relaylm setup` running?",
             ) from exc
+
+
+_CACHE_FIELDS = ("cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _uncached(reply: bytes) -> bytes:
+    """A Messages reply with the local server's prompt-cache hits counted as
+    input, as Bedrock counts them when the request asked for no caching.
+
+    shortcut: JSON replies only; a streamed reply keeps the router's counts.
+    Rewrite its message_start event if streaming apps need exact counts.
+    """
+    body = _parse(reply)
+    usage = body.get("usage") if body else None
+    if not isinstance(usage, dict) or not any(usage.get(f) for f in _CACHE_FIELDS):
+        return reply
+    usage["input_tokens"] = (usage.get("input_tokens") or 0) + sum(
+        usage.pop(f, None) or 0 for f in _CACHE_FIELDS
+    )
+    return json.dumps(body).encode()
 
 
 def _parse(raw: bytes) -> dict[str, Any] | None:
@@ -310,7 +333,7 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                 {},
                 started,
                 ignored=ignored,
-                schema_miss=reply.schema_miss,
+                bad_json=reply.bad_json,
             )
 
     return Handler

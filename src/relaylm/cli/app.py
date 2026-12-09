@@ -758,7 +758,10 @@ def setup(
         endpoint = f"http://{socket.gethostname()}:{router_port}/v1"
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
     typer.echo(f"Setup complete! Router ready at {endpoint}")
-    if router != "none":
+    if router != "none" and not (agents or team):
+        # `cloud setup`: only `cloud run`'s proxy uses the key, and it reads it.
+        typer.echo("The router's API key is kept in your keychain.")
+    elif router != "none":
         from relaylm.router.litellm import AUTO_MODEL, master_key
 
         typer.echo(
@@ -1066,21 +1069,61 @@ _OPENAI_HELP = (
 )
 
 
+_NEXT = (
+    "Next, run your tests against the local model: "
+    "relaylm cloud run --target local -- <test command>"
+)
+
+
 @cloud_app.command("setup")
 def cloud_setup(
     yes: bool = typer.Option(
         False, "--yes", "--non-interactive", help="Auto-accept all prompts."
     ),
+    server: str | None = typer.Option(
+        None,
+        "--server",
+        help="Use a shared RelayLM team server instead of a model on this "
+        "machine: its URL, as `relaylm setup --team` printed it. Asks for its key.",
+    ),
 ) -> None:
-    """Start the local model and router for the local cloud stack. Unlike
-    `relaylm setup`, it leaves your coding agents' config alone."""
+    """Start the local model and router for the local cloud stack, or reuse
+    the ones already running. Unlike `relaylm setup`, it leaves your coding
+    agents' config alone."""
+    from relaylm.cloud import run
+    from relaylm.config.loader import load_config, save_config
+
+    config = load_config()
+    if server:
+        _use_team_server(config, run.server_url(server))
+        return
+    if config.pop("cloud", None):  # switching back from a team server
+        save_config(config)
+    router = config.get("router") or {}
+    if router.get("type") == "litellm":
+        url, _ = run.router_target(config)
+        # shortcut: checks LiteLLM only, not vLLM behind it; `relaylm setup`
+        # restarts a stopped model.
+        if run.router_ready(url):
+            typer.echo(f"RelayLM is already running at {url}; using it.")
+            typer.echo(_NEXT)
+            return
+    if config.get("mode") == "team":
+        typer.echo(
+            "Error: this machine is a RelayLM team server, and it isn't answering. "
+            "Start it with `relaylm setup --team` (add `--native` if it was "
+            "installed that way). `relaylm cloud setup` won't turn it into a "
+            "single-user setup.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     setup(
         models=None,
         yes=yes,
         runtime=None,
-        port=8000,
+        port=router.get("vllm_port", 8000),
         router="litellm",
-        router_port=4000,
+        router_port=router.get("port", 4000),
         max_model_len=None,
         max_num_seqs=None,
         gpu_memory_util=None,
@@ -1089,10 +1132,33 @@ def cloud_setup(
         bind="0.0.0.0",
         agents=False,
     )
+    typer.echo(_NEXT)
+
+
+def _use_team_server(config: dict[str, Any], url: str) -> None:
+    """Point the cloud stack at a shared team server; nothing starts here."""
+    from relaylm.cloud import run
+    from relaylm.config.loader import save_config
+    from relaylm.providers.keychain import store_key
+
+    if not url.startswith(("http://", "https://")):
+        typer.echo(f"Error: --server needs an http(s) URL, got '{url}'.", err=True)
+        raise typer.Exit(code=2)
+    if not run.router_ready(url):
+        typer.echo(f"Error: no RelayLM server answers at {url}.", err=True)
+        raise typer.Exit(code=1)
+    key = typer.prompt("Team router API key", hide_input=True).strip()
+    if not run.server_accepts(url, key):
+        typer.echo(f"Error: the server at {url} rejected that key.", err=True)
+        raise typer.Exit(code=1)
+    store_key(run.TEAM_KEY_SERVICE, key)
+    save_config({**config, "cloud": {"server": url}})
     typer.echo(
-        "Next, run your tests against the local model: "
-        "relaylm cloud run --target local -- <test command>"
+        f"Using the shared RelayLM server at {url}: your app's calls reach it "
+        "through a proxy on this machine. Run `relaylm cloud setup` to switch "
+        "back to a local model."
     )
+    typer.echo(_NEXT)
 
 
 @cloud_app.command(
@@ -1125,7 +1191,7 @@ def cloud_run(
         typer.echo(f"Error: command not found: {cmd[0]}", err=True)
         raise typer.Exit(code=127) from exc
     if log is not None:
-        typer.echo(one_line(log), err=True)
+        typer.echo(one_line(log, code), err=True)
     raise typer.Exit(code=code)
 
 

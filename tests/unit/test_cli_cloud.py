@@ -2,10 +2,10 @@ import json
 import os
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from relaylm.cli.app import app
 from relaylm.config.loader import CONFIG_DIR, save_config
@@ -148,8 +148,8 @@ def test_run_ends_with_a_summary_that_flags_zero_calls() -> None:
     _litellm_config()
     with patch("relaylm.cloud.run.router_ready", return_value=True):
         result = runner.invoke(app, ["cloud", "run", "--", *CHILD])
-    # CHILD makes no model call: a hint that the app may not read the variable.
-    assert "no model calls" in result.stderr
+    # CHILD makes no model call and exits 3: the command, not the SDK, is blamed.
+    assert "exited with code 3" in result.stderr
 
 
 def _log_records() -> None:
@@ -161,7 +161,7 @@ def _log_records() -> None:
          "output_tokens": 1, "latency_ms": 1},
         {"run": "new", "target": "local", "model": "deepseek.v3.2",
          "input_tokens": 1000, "output_tokens": 1000, "latency_ms": 10,
-         "schema_miss": True},
+         "bad_json": True},
     ]  # fmt: skip
     LOG_FILE.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
@@ -191,3 +191,108 @@ def test_log_when_empty() -> None:
     result = runner.invoke(app, ["cloud", "log"])
     assert result.exit_code == 0
     assert "No calls logged" in result.output
+
+
+def _cloud_setup(
+    args: list[str], ready: bool, accepts: bool = True, key: str = "sk-team"
+) -> tuple[Result, MagicMock]:
+    setup = MagicMock()
+    with (
+        patch("relaylm.cloud.run.router_ready", return_value=ready),
+        patch("relaylm.cloud.run.server_accepts", return_value=accepts),
+        patch("relaylm.cli.app.setup", setup),
+    ):
+        result = runner.invoke(app, ["cloud", "setup", *args], input=f"{key}\n")
+    return result, setup
+
+
+def test_cloud_setup_reuses_a_running_router() -> None:
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": 4100}})
+    result, setup = _cloud_setup([], ready=True)
+    assert result.exit_code == 0, result.output
+    setup.assert_not_called()
+    assert "already running at http://127.0.0.1:4100" in result.output
+
+
+def test_cloud_setup_never_reconfigures_a_stopped_team_server() -> None:
+    save_config(
+        {"mode": "team", "router": {"type": "litellm", "host": "0.0.0.0", "port": 4000}}
+    )
+    result, setup = _cloud_setup([], ready=False)
+    assert result.exit_code == 1
+    setup.assert_not_called()
+    assert "relaylm setup --team" in result.output
+
+
+def test_cloud_setup_keeps_the_configured_ports() -> None:
+    save_config({"router": {"type": "litellm", "port": 4100, "vllm_port": 8100}})
+    result, setup = _cloud_setup(["--yes"], ready=False)
+    assert result.exit_code == 0, result.output
+    kwargs = setup.call_args.kwargs
+    assert (kwargs["port"], kwargs["router_port"], kwargs["agents"]) == (
+        8100,
+        4100,
+        False,
+    )
+
+
+def test_cloud_setup_server_uses_a_shared_team_server() -> None:
+    from relaylm.cloud.run import router_target
+    from relaylm.config.loader import load_config
+
+    _litellm_config()
+    result, setup = _cloud_setup(["--server", "http://gpu01:4000/v1/"], ready=True)
+    assert result.exit_code == 0, result.output
+    setup.assert_not_called()
+    assert "sk-team" not in result.output
+    assert router_target(load_config()) == ("http://gpu01:4000", "sk-team")
+
+
+def test_cloud_setup_server_rejects_a_bad_key_and_saves_nothing() -> None:
+    from relaylm.config.loader import load_config
+
+    _litellm_config()
+    result, _ = _cloud_setup(
+        ["--server", "http://gpu01:4000"], ready=True, accepts=False
+    )
+    assert result.exit_code == 1
+    assert "rejected" in result.output
+    assert "cloud" not in load_config()
+
+
+def test_cloud_setup_server_must_answer() -> None:
+    result, _ = _cloud_setup(["--server", "http://gpu01:4000"], ready=False)
+    assert result.exit_code == 1
+    assert "http://gpu01:4000" in result.output
+
+
+def test_plain_cloud_setup_switches_back_to_the_local_model() -> None:
+    from relaylm.config.loader import load_config
+
+    save_config(
+        {
+            "router": {"type": "litellm", "host": "127.0.0.1", "port": 4000},
+            "cloud": {"server": "http://gpu01:4000"},
+        }
+    )
+    result, setup = _cloud_setup([], ready=True)
+    assert result.exit_code == 0, result.output
+    assert "cloud" not in load_config()
+    assert "already running at http://127.0.0.1:4000" in result.output
+
+
+def test_child_runs_the_command_found_on_the_childs_path(tmp_path: Path) -> None:
+    # Windows looks next to RelayLM's own python.exe before PATH: the venv's
+    # python must win when the child's PATH puts it first.
+    from relaylm.cloud.run import _child
+
+    name = "relaylm-probe"
+    exe = tmp_path / (name + (".bat" if os.name == "nt" else ""))
+    exe.write_text("exit 0\n")
+    exe.chmod(0o755)
+    run = MagicMock(return_value=MagicMock(returncode=0))
+    with patch("relaylm.cloud.run.subprocess.run", run):
+        _child([name, "-x"], {"PATH": str(tmp_path)})
+    argv = run.call_args.args[0]
+    assert Path(argv[0]).resolve() == exe.resolve()
+    assert argv[1:] == ["-x"]

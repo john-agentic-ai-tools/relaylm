@@ -94,6 +94,16 @@ def test_setup_starts_router_by_default() -> None:
     assert "Router ready at http://127.0.0.1:4000/v1" in result.output
 
 
+def test_cloud_setup_never_prints_the_router_key() -> None:
+    # Only `cloud run`'s proxy uses it, and it reads the key itself.
+    from relaylm.router.litellm import master_key
+
+    result, _ = _run([], _manager(), cmd=("cloud", "setup", "--yes"))
+    assert result.exit_code == 0, result.output
+    assert master_key() not in result.output
+    assert "API key for the router" not in result.output
+
+
 def test_setup_router_none_removes_router_and_uses_vllm() -> None:
     router = _router()
     result, _ = _run(["--router", "none", "--port", "9000"], _manager(), router=router)

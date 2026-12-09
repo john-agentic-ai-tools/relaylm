@@ -7,6 +7,7 @@ the child's environment and no file is written (FR-009).
 """
 
 import os
+import shutil
 import subprocess
 import threading
 import urllib.error
@@ -18,11 +19,24 @@ from relaylm.cloud.env import cloud_env, strip_env
 from relaylm.cloud.log import CallLog
 from relaylm.cloud.proxy import Proxy
 
+# The shared team server's router key, kept apart from this machine's own.
+TEAM_KEY_SERVICE = "relaylm-team-server"
+
 
 def router_target(config: Mapping[str, Any]) -> tuple[str, str]:
-    """(router URL, master key) from RelayLM's config, or RuntimeError."""
+    """(router URL, API key) from RelayLM's config, or RuntimeError: the shared
+    team server set by `cloud setup --server`, else this machine's router."""
+    from relaylm.providers.keychain import get_key
     from relaylm.router.litellm import ROUTER_PORT, local_host, master_key
 
+    if server := (config.get("cloud") or {}).get("server"):
+        key = get_key(TEAM_KEY_SERVICE)
+        if not key:
+            raise RuntimeError(
+                f"No API key is stored for the shared server {server}. "
+                f"Run `relaylm cloud setup --server {server}` again."
+            )
+        return server, key
     router = config.get("router") or {}
     if router.get("type") != "litellm":
         raise RuntimeError(
@@ -36,6 +50,23 @@ def router_target(config: Mapping[str, Any]) -> tuple[str, str]:
 def router_ready(url: str) -> bool:
     try:
         with urllib.request.urlopen(f"{url}/health/liveliness", timeout=3) as resp:
+            return bool(200 <= resp.status < 300)
+    except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
+        return False
+
+
+def server_url(url: str) -> str:
+    """A router's base URL, given as setup prints it (often ending in /v1)."""
+    return url.strip().rstrip("/").removesuffix("/v1")
+
+
+def server_accepts(url: str, key: str) -> bool:
+    """True when the router at `url` accepts `key` (a 401 says it doesn't)."""
+    req = urllib.request.Request(
+        f"{url}/v1/models", headers={"Authorization": f"Bearer {key}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return bool(200 <= resp.status < 300)
     except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
         return False
@@ -64,8 +95,11 @@ def make_proxy(
 
 
 def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
+    # Windows looks for a bare name next to RelayLM's own python.exe before
+    # PATH, so `python` would skip an active venv: find it on the child's PATH.
+    argv = [shutil.which(cmd[0], path=env.get("PATH")) or cmd[0], *cmd[1:]]
     try:
-        return subprocess.run(list(cmd), env=dict(env), check=False).returncode
+        return subprocess.run(argv, env=dict(env), check=False).returncode
     except KeyboardInterrupt:
         return 130
 
