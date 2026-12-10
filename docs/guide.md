@@ -158,6 +158,12 @@ podman machine init
 podman machine start
 ```
 
+Containers run inside this VM, and RelayLM sizes the model for the VM's
+memory, not the Mac's. The default VM has 2 GB, which is too small for any
+model, so give it more, for example
+`podman machine init --memory 8192 --cpus 4`. Docker Desktop's limit is on
+its Resources settings page.
+
 ### Installing Docker
 
 **Linux (Ubuntu/Debian)**:

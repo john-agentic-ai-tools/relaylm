@@ -309,7 +309,10 @@ def _params_from_name(name: str) -> float:
     # Find a substring like "7B", "0.6B", "13B" — common across HF ids.
     import re
 
-    m = re.search(r"(\d+(?:\.\d+)?)\s*[Bb]\b", name)
-    if m:
+    # Mixture of experts, "8x7B": every expert is loaded. Slightly over the
+    # real count (shared layers), the safe side when sizing memory.
+    if m := re.search(r"(\d+)x(\d+(?:\.\d+)?)\s*[Bb]\b", name):
+        return int(m.group(1)) * float(m.group(2))
+    if m := re.search(r"(\d+(?:\.\d+)?)\s*[Bb]\b", name):
         return float(m.group(1))
     return 1.0

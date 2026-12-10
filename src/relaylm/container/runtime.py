@@ -37,6 +37,27 @@ def detect_runtime() -> str | None:
     return None
 
 
+def runtime_limits(runtime: str) -> tuple[float | None, int | None]:
+    """(RAM GiB, CPUs) the runtime's containers get. On macOS they run in a VM
+    much smaller than the machine (`podman machine` defaults to 2 GB).
+    (None, None) when the runtime doesn't say."""
+    fmt = (
+        "{{.Host.MemTotal}} {{.Host.CPUs}}"
+        if runtime == "podman"
+        else "{{.MemTotal}} {{.NCPU}}"
+    )
+    try:
+        out = subprocess.run(
+            [runtime, "info", "--format", fmt],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.split()
+        return round(int(out[0]) / 1024**3, 1), int(out[1])
+    except (subprocess.TimeoutExpired, OSError, ValueError, IndexError):
+        return None, None
+
+
 def image_exists(runtime: str, image: str) -> bool:
     """Return True if the image is already present in the local store."""
     try:
