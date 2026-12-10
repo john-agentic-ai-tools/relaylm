@@ -5,6 +5,7 @@ import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -158,6 +159,24 @@ def test_no_region_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
     with pytest.raises(RuntimeError, match="region"):
         Forwarder.from_env({"AWS_BEARER_TOKEN_BEDROCK": "t"})
+
+
+def test_profile_follows_botocores_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    config = tmp_path / "config"
+    config.write_text(
+        "[profile a]\nregion = eu-west-1\n[profile b]\nregion = us-west-2\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    env = {
+        "AWS_BEARER_TOKEN_BEDROCK": "t",
+        "AWS_DEFAULT_PROFILE": "a",  # botocore reads this one first
+        "AWS_PROFILE": "b",
+    }
+    assert Forwarder.from_env(env).region == "eu-west-1"
 
 
 def test_placeholder_or_missing_credentials_are_refused(

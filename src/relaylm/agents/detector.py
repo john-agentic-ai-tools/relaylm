@@ -1,3 +1,4 @@
+import copy
 import functools
 import os
 import re
@@ -8,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from relaylm.config.backup import create_backup, list_backups, restore_backup
+from relaylm.config.backup import create_backup
 from relaylm.config.loader import load_config, save_config
 from relaylm.platform import is_wsl2
 from relaylm.schemas.autoconfig import (
@@ -19,6 +20,9 @@ from relaylm.schemas.autoconfig import (
     ConfigChange,
     RevertResult,
 )
+
+# config.yml key: the `agents` section as the first autoconfig found it.
+PRE_AUTOCONFIG = "pre_autoconfig"
 
 
 def _wslpath_to_unix(win_path: str) -> Path | None:
@@ -406,6 +410,11 @@ def run_autoconfig(
                 reason="autoconfig-pre-write",
             )
 
+        # Autoconfig changes only `agents`; revert puts back the section as
+        # the first run found it, leaving later edits (providers) alone.
+        config.setdefault(
+            PRE_AUTOCONFIG, {"agents": copy.deepcopy(config.get("agents"))}
+        )
         agents_config = config.setdefault("agents", {})
         previous = dict(agents_config)
         for change in changes:
@@ -479,48 +488,40 @@ def run_autoconfig(
     )
 
 
-def _revert_agent_files() -> None:
-    """Restore agent config files RelayLM wrote, before config.yml loses
-    the record of them."""
+def _revert_agent_files(agents: dict[str, Any]) -> None:
+    """Undo only what RelayLM wrote into each agent file: edits the developer
+    made since are kept."""
     from relaylm.agents import claude_code, opencode
 
-    for name, entry in load_config().get("agents", {}).items():
+    for name, entry in agents.items():
         target = entry.get("config_file") if isinstance(entry, dict) else None
         if not target:
             continue
         saved = entry.get("backup_file")
-        if saved and Path(saved).exists():
-            shutil.copy2(saved, target)
-        elif name == "opencode":
-            opencode.remove(Path(target))
+        backup = Path(saved) if saved else None  # a missing file reads as {}
+        if name == "opencode":
+            opencode.remove(Path(target), backup)
         elif name == "claude-code":
-            claude_code.remove(Path(target))
+            claude_code.remove(Path(target), backup)
 
 
 def revert_autoconfig() -> RevertResult:
-    _revert_agent_files()
-    backups = list_backups()
-    if not backups:
+    config = load_config()
+    pre = config.pop(PRE_AUTOCONFIG, None)
+    if pre is None and not config.get("agents"):
         return RevertResult(
             success=False,
-            message=(
-                "No backup found. "
-                "Run `relaylm autoconfig` first to create a backup."
-            ),
+            message="No autoconfig backup found. Run `relaylm autoconfig` first.",
         )
-
-    latest = backups[0]
-    timestamp = latest["timestamp"]
-    restored = restore_backup(timestamp)
-    if restored is None:
-        return RevertResult(
-            success=False,
-            backup_timestamp=timestamp,
-            message=f"Backup '{timestamp}' could not be restored.",
-        )
-
+    _revert_agent_files(config.get("agents") or {})
+    # Configs from before PRE_AUTOCONFIG existed: no agents section is the undo.
+    previous = (pre or {}).get("agents")
+    if previous:
+        config["agents"] = previous
+    else:
+        config.pop("agents", None)
+    save_config(config)
     return RevertResult(
         success=True,
-        backup_timestamp=timestamp,
-        message=f"Configuration restored from backup '{timestamp}'.",
+        message="Agent settings restored to how they were before `relaylm autoconfig`.",
     )

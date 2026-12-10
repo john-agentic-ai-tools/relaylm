@@ -96,7 +96,7 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 | `relaylm providers add` | Configure an external AI provider |
 | `relaylm providers list-cmd` | List configured providers |
 | `relaylm autoconfig` | Detect coding agents and record them in RelayLM's config |
-| `relaylm autoconfig revert` | Restore the previous config from the most recent backup |
+| `relaylm autoconfig revert` | Undo what autoconfig wrote, keeping your later edits |
 | `relaylm config show` | Print current configuration |
 | `relaylm config path` | Print configuration file path |
 | `relaylm config restore` | Restore configuration from a backup |

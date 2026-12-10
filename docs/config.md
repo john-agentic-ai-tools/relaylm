@@ -18,13 +18,10 @@ container_runtime: podman
 models:
   - name: Qwen/Qwen3-0.6B
     source: huggingface
-    gpu_index: null
-    args: {}
 fallback:
   order:
     - local
     - anthropic
-  timeout_seconds: 30
 router:
   type: litellm
   host: 127.0.0.1
@@ -47,10 +44,7 @@ providers:
 | `models` | array | yes | List of deployed models |
 | `models[].name` | string | yes | Hugging Face model ID |
 | `models[].source` | string | yes | Model source (e.g., `huggingface`) |
-| `models[].gpu_index` | int or null | no | GPU device index |
-| `models[].args` | object | no | Additional vLLM arguments |
 | `fallback.order` | array | no | Provider fallback priority |
-| `fallback.timeout_seconds` | int | no | Fallback request timeout |
 | `router.type` | string | no | Prompt router: `litellm` or `none` |
 | `router.host` | string | no | Router bind address (`127.0.0.1`, or `--bind` in team mode) |
 | `router.workers` | int | no | Team mode: LiteLLM worker processes |
@@ -65,7 +59,8 @@ providers:
 | `providers.{name}.model` | string | no | Cloud model that complex prompts are routed to |
 | `cloud.server` | string | no | Shared team server the local cloud stack uses, set by `relaylm cloud setup --server`; its key is in the keychain (service `relaylm-team-server`) |
 | `agents.{name}.config_file` | string | no | Agent config file that autoconfig wrote the router into |
-| `agents.{name}.backup_file` | string | no | Copy of that file from before RelayLM changed it; `autoconfig revert` restores it |
+| `agents.{name}.backup_file` | string | no | Copy of that file from before RelayLM changed it; `autoconfig revert` puts back the values RelayLM overwrote from it |
+| `pre_autoconfig` | object | no | The `agents` section as the first `relaylm autoconfig` found it; `autoconfig revert` restores it and removes this key |
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
 
 ### Routing Keywords
@@ -104,15 +99,11 @@ container_runtime: podman
 models:
   - name: Qwen/Qwen3-4B
     source: huggingface
-    gpu_index: 0
-    args:
-      max_model_len: 4096
 fallback:
   order:
     - local
     - anthropic
     - openai
-  timeout_seconds: 60
 router:
   type: litellm
   host: 127.0.0.1

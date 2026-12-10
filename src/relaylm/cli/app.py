@@ -736,7 +736,7 @@ def setup(
     config["version"] = 1
     config["container_runtime"] = rt
     config["models"] = [spec_to_config_entry(s) for s in selected_specs]
-    config.setdefault("fallback", {"order": ["local"], "timeout_seconds": 30})
+    config.setdefault("fallback", {"order": ["local"]})
     config["router"] = {
         "type": router,
         "host": bind if team else "127.0.0.1",
@@ -759,8 +759,11 @@ def setup(
     if router == "none":
         from relaylm.agents import claude_code
 
-        cc_file = config.get("agents", {}).get("claude-code", {}).get("config_file")
-        if cc_file and claude_code.remove(Path(cc_file)):
+        cc = config.get("agents", {}).get("claude-code", {})
+        cc_file, saved = cc.get("config_file"), cc.get("backup_file")
+        if cc_file and claude_code.remove(
+            Path(cc_file), Path(saved) if saved else None
+        ):
             typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
     if agents and not team:
         # After the router config is saved, so agent files get the new port.
@@ -1046,7 +1049,7 @@ def autoconfig(
 
 @autoconfig_app.command()
 def revert() -> None:
-    """Restore relaylm config and agent files from the latest autoconfig backup."""
+    """Undo what autoconfig wrote into relaylm config and the agent files."""
     from relaylm.agents.detector import revert_autoconfig
 
     result = revert_autoconfig()

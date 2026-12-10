@@ -62,9 +62,7 @@ class ProviderManager:
             "model": model or DEFAULT_MODELS[name],
         }
 
-        fallback = self.config.setdefault(
-            "fallback", {"order": ["local"], "timeout_seconds": 30}
-        )
+        fallback = self.config.setdefault("fallback", {"order": ["local"]})
         if name not in fallback.get("order", []):
             fallback.setdefault("order", ["local"]).append(name)
 

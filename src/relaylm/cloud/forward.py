@@ -53,7 +53,9 @@ class Forwarder:
             from botocore.exceptions import BotoCoreError
         except ImportError as exc:
             raise RuntimeError(_INSTALL) from exc
-        session = botocore.session.Session(profile=env.get("AWS_PROFILE"))
+        # botocore's own order, so the app and the forwarder sign as one profile.
+        profile = env.get("AWS_DEFAULT_PROFILE") or env.get("AWS_PROFILE")
+        session = botocore.session.Session(profile=profile)
         try:
             region = (
                 env.get("AWS_REGION")

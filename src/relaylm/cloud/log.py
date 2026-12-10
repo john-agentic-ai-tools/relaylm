@@ -136,10 +136,14 @@ class CallLog:
         }
         if ignored:
             record["ignored"] = ignored
-        if self.capture:
-            record["prompt"] = (request or b"").decode(errors="replace")
-            record["reply"] = (reply or b"").decode(errors="replace")
-        line = json.dumps(record) + "\n"
+        line_record = record
+        if self.capture:  # text goes to the file only: `serve` runs for days
+            line_record = {
+                **record,
+                "prompt": (request or b"").decode(errors="replace"),
+                "reply": (reply or b"").decode(errors="replace"),
+            }
+        line = json.dumps(line_record) + "\n"
         with self._lock:
             self.records.append(record)
             self.path.parent.mkdir(parents=True, exist_ok=True)
