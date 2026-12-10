@@ -7,6 +7,22 @@ import pytest
 from relaylm.container import runtime
 
 
+@pytest.mark.parametrize(
+    ("rt", "field", "stdout", "expected"),
+    [
+        ("podman", "{{.Host.MemTotal}}", "2147483648 4\n", (2.0, 4)),
+        ("docker", "{{.MemTotal}}", "8589934592 6\n", (8.0, 6)),
+        ("docker", "{{.MemTotal}}", "", (None, None)),  # info failed
+    ],
+)
+def test_runtime_limits(
+    rt: str, field: str, stdout: str, expected: tuple[float | None, int | None]
+) -> None:
+    with patch("subprocess.run", return_value=MagicMock(stdout=stdout)) as run:
+        assert runtime.runtime_limits(rt) == expected
+    assert field in run.call_args.args[0][-1]
+
+
 class TestImageExists:
     def test_returns_true_when_inspect_succeeds(self) -> None:
         completed = MagicMock(returncode=0)

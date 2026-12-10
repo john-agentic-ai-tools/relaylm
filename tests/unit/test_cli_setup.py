@@ -50,6 +50,7 @@ def _run(
     autoconfig: MagicMock | None = None,
     cloud: bool = False,
     cmd: tuple[str, ...] = ("setup", "--yes"),
+    limits: tuple[float | None, int | None] = (None, None),
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
     router = router or _router()
@@ -59,6 +60,7 @@ def _run(
         patch("relaylm.models.access.check_access", side_effect=check),
         patch("relaylm.hardware.detector.detect", return_value=hw),
         patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
+        patch("relaylm.container.runtime.runtime_limits", return_value=limits),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
         patch("relaylm.container.vllm.running_context", return_value=16384),
         patch("relaylm.router.litellm.has_cloud_provider", return_value=cloud),
@@ -578,3 +580,35 @@ def test_providers_add_warns_that_a_typed_key_is_in_shell_history() -> None:
     assert result.exit_code == 0, result.output
     assert "shell history" in result.stderr
     assert "plain text" in result.stderr  # and where the key went
+
+
+def test_cpu_model_is_sized_for_the_runtimes_vm() -> None:
+    # macOS: containers get the VM's memory, whatever the Mac has.
+    mac = HardwareProfile(ram_gb=16.0, cpu_cores=8, ram_available_gb=14.0)
+    whole, _ = _run([], _manager(), hw=mac)
+    vm, _ = _run([], _manager(), hw=mac, limits=(4.0, 4))
+    assert vm.exit_code == 0, vm.output
+    assert "docker gives containers 4.0 GB of RAM" in vm.output
+    picked = [line for line in vm.output.splitlines() if "Selected models" in line]
+    assert picked and picked[0] not in whole.output  # a smaller model
+    assert mac.ram_gb == 16.0  # the detected profile is left alone
+
+
+def test_pick_model_keeps_a_running_model_it_cannot_measure() -> None:
+    # A llama.cpp container whose arguments can't be read: held is None.
+    from relaylm.cli.app import _pick_model
+    from relaylm.models.registry import find
+
+    current = find("Qwen/Qwen3-4B")
+    chosen, hw, note = _pick_model(
+        HW,
+        backend="llamacpp",
+        contexts=[16384],
+        tp=1,
+        current=current,
+        held=None,
+        is_available=lambda _spec: True,
+        label="llama.cpp",
+    )
+    assert chosen is current and hw is HW
+    assert note == "llama.cpp is already running; keeping the configured model."

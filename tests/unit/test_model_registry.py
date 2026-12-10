@@ -93,6 +93,10 @@ class TestHeuristicSpec:
         m = heuristic_spec("someone/Foo-0.6B")
         assert m.params_b == 0.6
 
+    def test_mixture_of_experts_counts_every_expert(self) -> None:
+        m = heuristic_spec("mistralai/Mixtral-8x7B-Instruct-v0.1")
+        assert m.params_b == 56.0
+
     def test_defaults_when_no_size_in_name(self) -> None:
         m = heuristic_spec("someone/NoSizeHint")
         assert m.params_b == 1.0

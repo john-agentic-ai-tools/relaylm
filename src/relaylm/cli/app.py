@@ -10,8 +10,13 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from relaylm.cloud.log import CallLog
     from relaylm.container.vllm import ResolvedVLLMArgs
+    from relaylm.hardware.detector import HardwareProfile
+    from relaylm.models.registry import ModelSpec
+    from relaylm.models.selector import Backend
 
 
 def _version_callback(value: bool) -> None:
@@ -61,6 +66,93 @@ def _secrets_check() -> None:
 
 _PROGRESS_THROTTLE_SECONDS = 5.0
 _WAIT_LOG_MAX_CHARS = 90
+
+
+def _within_runtime(hardware: "HardwareProfile", rt: str) -> "HardwareProfile":
+    """`hardware` with RAM and CPUs capped to what `rt`'s containers get."""
+    from relaylm.container.runtime import runtime_limits
+
+    mem_gb, cpus = runtime_limits(rt)
+    out = copy.copy(hardware)
+    if mem_gb and mem_gb < hardware.ram_gb:
+        typer.echo(
+            f"Note: {rt} gives containers {mem_gb:.1f} GB of RAM, so models are "
+            "sized for that. Give its VM more memory for a bigger model."
+        )
+        out.ram_gb = mem_gb
+        out.ram_available_gb = min(hardware.ram_available_gb, mem_gb)
+    if cpus:
+        out.cpu_cores = min(hardware.cpu_cores, cpus)
+    return out
+
+
+def _pick_model(
+    hardware: "HardwareProfile",
+    *,
+    backend: "Backend",
+    contexts: list[int],
+    tp: int,
+    current: "ModelSpec | None",
+    held: float | None,
+    is_available: "Callable[[ModelSpec], bool]",
+    label: str,
+) -> "tuple[ModelSpec | None, HardwareProfile, str | None]":
+    """(model to serve, hardware it was sized for, note to print).
+
+    The largest model that fits at the first context in `contexts` that has
+    one, counting the memory our running server `held` as free. Never smaller
+    than `current`, the model that server already serves.
+    """
+    from relaylm.models.selector import (
+        AGENT_MIN_PARAMS_B,
+        MIN_CONTEXT_TOKENS,
+        select_model,
+    )
+
+    keep = f"{label} is already running; keeping the configured model."
+    if current is not None and held is None:
+        # Our server holds memory we can't measure, so a fresh selection
+        # would see too little room. Keep the model it is serving.
+        return current, hardware, keep
+    select_hw = hardware
+    if held is not None:
+        # What our own server holds is ours to reuse.
+        select_hw = copy.copy(hardware)
+        if hardware.has_nvidia_gpu:
+            # On every GPU the server is split across.
+            select_hw.gpu_vram_free_gb = [
+                min(total, free + held) if i < tp else free
+                for i, (total, free) in enumerate(
+                    zip(hardware.gpu_vram_gb, hardware.gpu_vram_free_gb)
+                )
+            ]
+        else:
+            select_hw.ram_available_gb = min(
+                hardware.ram_gb, hardware.ram_available_gb + held
+            )
+    chosen = None
+    for ctx in contexts:
+        # The bigger context only for a model agents can use.
+        floor = AGENT_MIN_PARAMS_B if ctx > MIN_CONTEXT_TOKENS else 0.0
+
+        def _usable(spec: "ModelSpec", floor: float = floor) -> bool:
+            return spec.params_b >= floor and is_available(spec)
+
+        chosen = select_model(
+            select_hw, backend=backend, min_context=ctx, is_available=_usable, tp=tp
+        )
+        if chosen is not None:
+            break
+    if current is None:
+        return chosen, select_hw, None
+    if chosen is None or chosen.params_b <= current.params_b:
+        return current, select_hw, keep
+    return (
+        chosen,
+        select_hw,
+        f"There is room for a bigger model: switching from {current.name} "
+        f"to {chosen.name}.",
+    )
 
 
 def _start_router(
@@ -275,6 +367,7 @@ def setup(
         raise typer.Exit(code=1)
     if rt is not None:
         typer.echo(f"Using container runtime: {rt}")
+        hardware = _within_runtime(hardware, rt)
 
     from relaylm.container.vllm import (
         TEAM_GPU_UTIL,
@@ -412,88 +505,52 @@ def setup(
                 if saved and running
                 else None
             )
-        if current is not None and held is None:
-            # Our container holds memory we can't measure, so a fresh selection
-            # would see too little room. Keep the model it is serving.
-            typer.echo(f"{label} is already running; keeping the configured model.")
-            selected_specs = [current]
-        else:
-            if held is not None:
-                # What our own container holds is ours to reuse.
-                select_hw = copy.copy(hardware)
-                if hardware.has_nvidia_gpu:
-                    # On every GPU the server is split across.
-                    select_hw.gpu_vram_free_gb = [
-                        min(total, free + held) if i < tp else free
-                        for i, (total, free) in enumerate(
-                            zip(hardware.gpu_vram_gb, hardware.gpu_vram_free_gb)
-                        )
-                    ]
-                else:
-                    select_hw.ram_available_gb = min(
-                        hardware.ram_gb, hardware.ram_available_gb + held
-                    )
-            skipped: list[str] = []
+        skipped: list[str] = []
 
-            def _available(spec: ModelSpec) -> bool:
-                repo, access = _probe(spec)
-                if access in ("gated", "missing"):
-                    skipped.append(repo)
-                    return False
-                return True
+        def _available(spec: ModelSpec) -> bool:
+            repo, access = _probe(spec)
+            if access in ("gated", "missing"):
+                skipped.append(repo)
+                return False
+            return True
 
-            chosen = None
-            for ctx in contexts:
-                # The bigger context only for a model agents can use.
-                floor = AGENT_MIN_PARAMS_B if ctx > MIN_CONTEXT_TOKENS else 0.0
-
-                def _usable(spec: ModelSpec, floor: float = floor) -> bool:
-                    return spec.params_b >= floor and _available(spec)
-
-                chosen = select_model(
-                    select_hw,
-                    backend=backend,
-                    min_context=ctx,
-                    is_available=_usable,
-                    tp=tp,
+        chosen, select_hw, note = _pick_model(
+            hardware,
+            backend=backend,
+            contexts=contexts,
+            tp=tp,
+            current=current,
+            held=held,
+            is_available=_available,
+            label=label,
+        )
+        for name in dict.fromkeys(skipped):
+            typer.echo(
+                f"Skipping {name}: gated model, your account has no access. "
+                f"Accept the license at https://huggingface.co/{name} "
+                "and set HF_TOKEN to use it."
+            )
+        if note:
+            typer.echo(note)
+        if chosen is None:
+            if hardware.has_nvidia_gpu:
+                free_gb = hardware.primary_gpu_vram_free_gb
+                total_gb = hardware.primary_gpu_vram_gb
+                room = f"VRAM ({free_gb:.1f} GB free of {total_gb:.1f} GB total)"
+            else:
+                room = (
+                    f"RAM ({hardware.ram_available_gb:.1f} GB available "
+                    f"of {hardware.ram_gb:.1f} GB total)"
                 )
-                if chosen is not None:
-                    break
-            for name in dict.fromkeys(skipped):
-                typer.echo(
-                    f"Skipping {name}: gated model, your account has no access. "
-                    f"Accept the license at https://huggingface.co/{name} "
-                    "and set HF_TOKEN to use it."
-                )
-            if current is not None and (
-                chosen is None or chosen.params_b <= current.params_b
-            ):
-                typer.echo(f"{label} is already running; keeping the configured model.")
-                chosen = current
-            elif current is not None and chosen is not None:
-                typer.echo(
-                    f"There is room for a bigger model: switching from "
-                    f"{current.name} to {chosen.name}."
-                )
-            if chosen is None:
-                if hardware.has_nvidia_gpu:
-                    free_gb = hardware.primary_gpu_vram_free_gb
-                    total_gb = hardware.primary_gpu_vram_gb
-                    room = f"VRAM ({free_gb:.1f} GB free of {total_gb:.1f} GB total)"
-                else:
-                    room = (
-                        f"RAM ({hardware.ram_available_gb:.1f} GB available "
-                        f"of {hardware.ram_gb:.1f} GB total)"
-                    )
-                typer.echo(
-                    f"No local model fits your available {room}.\n"
-                    "Configure a cloud provider to use cloud inference instead:\n"
-                    "  relaylm providers add anthropic --key sk-ant-...\n"
-                    "  relaylm providers add openai    --key sk-...",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            selected_specs = [chosen]
+            typer.echo(
+                f"No local model fits your available {room}.\n"
+                "Configure a cloud provider to use cloud inference instead:\n"
+                "  relaylm providers add anthropic --key sk-ant-...\n"
+                "  relaylm providers add openai    --key sk-...",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        selected_specs = [chosen]
 
     typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
     primary = selected_specs[0]
