@@ -7,6 +7,7 @@ with a canned chat completion, so no model or container is needed.
 import json
 import os
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -347,6 +348,28 @@ def test_openai_route_reaches_the_local_model(
     assert sent["auth"] == "Bearer sk-master"
     assert sent["body"]["model"] == "local"
     assert _openai(mantle_env, "/models")["data"] == [{"id": "local"}]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Host": "rebound.example:{port}"},  # DNS rebinding: the page's own name
+        {"Origin": "https://any.example"},  # a cross-site fetch
+    ],
+)
+def test_browser_requests_are_refused(
+    headers: dict[str, str], router: StubRouter
+) -> None:
+    with Proxy(router.url, key="sk-master") as port:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/openai/v1/chat/completions",
+            data=b'{"messages": []}',
+            headers={k: v.format(port=port) for k, v in headers.items()},
+        )
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req, timeout=10)
+    assert err.value.code == 403
+    assert router.requests == []  # nothing reached the model
 
 
 def test_bedrock_target_forwards_resigned_and_returns_bedrocks_reply(

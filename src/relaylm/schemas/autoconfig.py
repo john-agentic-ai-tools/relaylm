@@ -34,7 +34,6 @@ class AutoconfigResult(BaseModel):
 
 class RevertResult(BaseModel):
     success: bool
-    backup_timestamp: str | None = None
     message: str = ""
 
 

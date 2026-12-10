@@ -674,7 +674,7 @@ Reports what would change without writing.
 relaylm autoconfig revert
 ```
 
-Restores `~/.config/relaylm/config.yml` from the most recent autoconfig backup, and restores the agent config files autoconfig wrote from their backups.
+Undoes what autoconfig wrote, and nothing else. In `~/.config/relaylm/config.yml` the `agents` section goes back to how the first autoconfig found it; providers and other settings added since are kept. In each agent config file, the settings RelayLM wrote go back to their earlier values (or are removed); your own edits since then are kept.
 
 ---
 

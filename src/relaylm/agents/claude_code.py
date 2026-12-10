@@ -51,13 +51,16 @@ def apply(url: str, key: str) -> AgentConfigResult:
     return AgentConfigResult(agent=NAME, status="written", path=path, backup=saved)
 
 
-def remove(path: Path | None = None) -> bool:
-    """Delete exactly RelayLM's env keys. True if the file changed."""
+def remove(path: Path | None = None, backup: Path | None = None) -> bool:
+    """Undo exactly RelayLM's env keys: back to their values in `backup` (the
+    file before RelayLM), else deleted. True if the file changed."""
     path = path or settings_path()
     data = jsonfile.read(path)
     env = (data or {}).get("env", {})
     if data is None or not any(k in env for k in ENV_KEYS):
         return False
+    old = ((jsonfile.read(backup) if backup else None) or {}).get("env", {})
     data["env"] = {k: v for k, v in env.items() if k not in ENV_KEYS}
+    data["env"].update({k: old[k] for k in ENV_KEYS if k in old})
     jsonfile.write(path, data, NAME)
     return True

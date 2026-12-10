@@ -95,13 +95,21 @@ def apply(
     return AgentConfigResult(agent=NAME, status="written", path=path, backup=saved)
 
 
-def remove(path: Path) -> None:
-    """Undo ``apply`` on a file RelayLM created (no backup to restore)."""
+def remove(path: Path, backup: Path | None = None) -> None:
+    """Undo ``apply`` and nothing else: what it set goes back to its value in
+    `backup` (the file before RelayLM), else is deleted."""
     data = jsonfile.read(path)
     if not data:
         return
-    data.get("provider", {}).pop(PROVIDER, None)
+    old = (jsonfile.read(backup) if backup else None) or {}
+    providers = data.get("provider", {})
+    providers.pop(PROVIDER, None)
+    if PROVIDER in old.get("provider", {}):
+        providers[PROVIDER] = old["provider"][PROVIDER]
     for k in ("model", "small_model"):
-        if k in data and _ours(data[k]):
-            del data[k]
+        if k in data and _ours(data[k]):  # not one the user picked since
+            if k in old:
+                data[k] = old[k]
+            else:
+                del data[k]
     jsonfile.write(path, data, NAME)

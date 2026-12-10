@@ -115,6 +115,7 @@ def test_capture_stores_text_only_when_asked(tmp_path: Path) -> None:
     rec = read(tmp_path / "c.jsonl")[0]
     assert rec["prompt"] == '{"q": 1}'
     assert rec["reply"] == "{}"
+    assert "prompt" not in log.records[0]  # not held in memory for the run
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

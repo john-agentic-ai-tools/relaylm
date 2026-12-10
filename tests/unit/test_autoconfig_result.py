@@ -69,6 +69,7 @@ import json  # noqa: E402
 import pytest  # noqa: E402
 
 from relaylm.agents import detector  # noqa: E402
+from relaylm.config.backup import create_backup  # noqa: E402
 from relaylm.config.loader import load_config, save_config  # noqa: E402
 
 
@@ -144,8 +145,38 @@ class TestAgentFiles:
         detector.run_autoconfig(claude_code=True)  # rerun must keep first backup
         assert oc.read_bytes() != b'{"model": "a/b"}'
         assert detector.revert_autoconfig().success
-        assert oc.read_bytes() == b'{"model": "a/b"}'
-        assert cc.read_bytes() == b'{"theme": "dark"}'
+        reverted = json.loads(oc.read_text())
+        assert reverted["model"] == "a/b"
+        assert "relaylm" not in reverted["provider"]
+        assert json.loads(cc.read_text()) == {"theme": "dark", "env": {}}
+
+    def test_revert_keeps_later_edits_and_restores_overwritten_values(self, env):
+        _router()
+        cc = env / ".claude" / "settings.json"
+        cc.parent.mkdir()
+        cc.write_text('{"env": {"ANTHROPIC_MODEL": "mine"}}')
+        detector.run_autoconfig(claude_code=True)
+        settings = json.loads(cc.read_text())
+        settings["permissions"] = {"allow": ["Bash(ls)"]}  # edited after autoconfig
+        cc.write_text(json.dumps(settings))
+        detector.revert_autoconfig()
+        assert json.loads(cc.read_text()) == {
+            "env": {"ANTHROPIC_MODEL": "mine"},
+            "permissions": {"allow": ["Bash(ls)"]},
+        }
+
+    def test_revert_undoes_only_autoconfig_in_relaylm_config(self, env):
+        _router()
+        detector.run_autoconfig()
+        config = load_config()
+        config["providers"] = {"anthropic": {"enabled": True}}  # added later
+        save_config(config)
+        create_backup()  # as `providers add` and `setup` do
+        assert detector.revert_autoconfig().success
+        config = load_config()
+        assert "agents" not in config and detector.PRE_AUTOCONFIG not in config
+        assert config["providers"] == {"anthropic": {"enabled": True}}
+        assert not detector.revert_autoconfig().success  # nothing left to undo
 
     def test_revert_removes_keys_from_files_relaylm_created(self, env):
         _router()

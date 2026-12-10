@@ -1,6 +1,7 @@
 """A loopback HTTP server that answers Bedrock Converse calls with the local model.
 
-It checks no identity, so it never listens off this machine (FR-003). Each
+It checks no identity, so it never listens off this machine (FR-003), and it
+refuses browsers, which can still reach loopback. Each
 request is translated to a chat completion on RelayLM's router, and the reply
 is translated back.
 """
@@ -279,7 +280,23 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             self._send(status, body, {"Content-Type": "application/json"})
             return status, body
 
+        def _from_browser(self) -> bool:
+            """Refuse web pages, which can reach loopback too (DNS rebinding
+            gives them the wrong Host). SDKs send our Host and no Origin."""
+            hosts = {f"{LOOPBACK}:{proxy.port}", f"localhost:{proxy.port}"}
+            if self.headers.get("Host") in hosts and "Origin" not in self.headers:
+                return False
+            err = BedrockError(
+                403,
+                "AccessDeniedException",
+                "The RelayLM proxy answers only local SDK calls, not browsers.",
+            )
+            self._send(err.status, err.body(), err.headers())
+            return True
+
         def do_GET(self) -> None:
+            if self._from_browser():
+                return
             if proxy.forwarder:
                 self._bedrock("GET")
             elif not self._forward("GET"):
@@ -291,6 +308,8 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                 self._send(err.status, err.body(), err.headers())
 
         def do_POST(self) -> None:
+            if self._from_browser():
+                return
             if proxy.forwarder:
                 self._bedrock("POST")
                 return

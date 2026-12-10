@@ -140,8 +140,6 @@ def spec_to_config_entry(spec: ModelSpec) -> dict[str, Any]:
     return {
         "name": spec.name,
         "source": "huggingface",
-        "gpu_index": None,
-        "args": {},
     }
 
 
