@@ -119,7 +119,7 @@ worth it for any model you expect users to run regularly.
 
 - **PEP 8**: Follow Python's style guide
 - **Type hints**: Required for all public APIs
-- **TDD**: Test-First Development per the [project constitution](.specify/memory/constitution.md)
+- **TDD**: Test-First Development
   - Tests MUST be written before implementation code
   - Tests MUST fail initially (Red phase)
   - Tests MUST pass after implementation (Green phase)
