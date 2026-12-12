@@ -177,6 +177,6 @@ Prompts that contain words such as `refactor`, `migrate`, `root cause` or
 | `401` from the router | OpenCode or curl is not sending the router API key. Use the key `relaylm setup` printed, not the OpenRouter key. |
 | `429` on complex prompts | The free model's rate limit is used up for today, or the model is busy. Wait, or pick another `:free` model and run step 3 again. |
 | `FreeUsageLimitError` | You are using an OpenCode Zen free model, which only works inside the OpenCode app. Use OpenRouter as in step 3. |
-| Complex prompt stays local | The prompt has no complex keyword, and the scorer rated it simple. Add a keyword to `routing.complex_keywords`. |
+| Complex prompt stays local | The prompt has no complex keyword, and the scorer rated it a tier your local model serves (setup prints the split). Add a keyword to `routing.complex_keywords`, or set `routing.local_tiers`; see [Local Tiers](config.md#local-tiers). |
 | Simple prompt fails with a context-length error | OpenCode's system prompt plus tools is larger than the local model's context. Use a model with a longer context, or pin `relaylm/openai` for this work. |
 | A free model disappears | Free models rotate. Pick another from step 1 and run step 3 again. |

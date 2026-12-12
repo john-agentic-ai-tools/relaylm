@@ -596,12 +596,18 @@ openai: enabled=True, no key
 
 `relaylm setup` starts a [LiteLLM](https://docs.litellm.ai/docs/proxy/auto_routing)
 proxy in front of vLLM. It scores each prompt with a local heuristic (no
-extra model call) and picks a tier:
+extra model call) and picks a tier. Which tiers stay local depends on what
+the local model can handle; the rest go to the first cloud provider in
+`fallback.order` (everything stays local without one):
 
-| Tier | Goes to |
-|------|---------|
-| Simple, medium | Local vLLM model |
-| Complex, reasoning | First cloud provider in `fallback.order` (local if none) |
+| Local model | Stays local | Goes to the cloud |
+|-------------|-------------|-------------------|
+| GPU, 30B or more | Simple, medium, complex | Reasoning |
+| GPU, 14B to under 30B | Simple, medium | Complex, reasoning |
+| CPU only, or GPU under 14B | Simple | Medium, complex, reasoning |
+
+Setup prints the split it chose. To pick the tiers yourself, see
+[Local Tiers](config.md#local-tiers).
 
 Prompts that contain a "complex" keyword (such as `refactor`, `migrate`,
 `root cause`, `race condition`) always go to the cloud provider. You can

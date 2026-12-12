@@ -1,0 +1,53 @@
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+litellm_settings:
+  use_chat_completions_url_for_anthropic_messages: true
+model_list:
+- litellm_params: &id001
+    api_base: http://relaylm-vllm:8000/v1
+    model: hosted_vllm/Qwen/Qwen3-14B-AWQ
+  model_info: &id002
+    max_input_tokens: 11059
+  model_name: local
+- litellm_params:
+    api_key: os.environ/ANTHROPIC_API_KEY
+    model: anthropic/claude-sonnet-5-5
+  model_name: anthropic
+- litellm_params: *id001
+  model_info: *id002
+  model_name: local-auto
+- litellm_params:
+    complexity_router_config:
+      keyword_tier_rules:
+      - keywords:
+        - refactor
+        - migrate
+        - migration
+        - architecture
+        - design a
+        - root cause
+        - race condition
+        - deadlock
+        - concurrency
+        - concurrent
+        - distributed
+        - investigate
+        - prove
+        - memory leak
+        - whole codebase
+        - entire codebase
+        - across the codebase
+        tier: COMPLEX
+      tiers:
+        COMPLEX: anthropic
+        MEDIUM: local-auto
+        REASONING: anthropic
+        SIMPLE: local-auto
+    complexity_router_default_model: local-auto
+    model: auto_router/complexity_router
+  model_name: relaylm-auto
+router_settings:
+  context_window_fallbacks:
+  - local-auto:
+    - anthropic
+  enable_pre_call_checks: true
