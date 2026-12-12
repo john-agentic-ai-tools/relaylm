@@ -722,12 +722,14 @@ def setup(
             typer.echo("")
 
         if resolved is not None:
-            if total_vram_gb > 0:
+            # vLLM only: llama.cpp has no utilization share (util is 0.0).
+            if total_vram_gb > 0 and not llamacpp:
                 typer.echo(
                     f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
                     f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
                     f"{free_vram_gb:.1f} GB free)"
                 )
+            if total_vram_gb > 0:
                 typer.echo(
                     f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
                     f"overhead {resolved.overhead_gb:.1f} GB + "

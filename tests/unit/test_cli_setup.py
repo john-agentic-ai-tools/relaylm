@@ -325,6 +325,28 @@ def test_small_gpu_uses_llamacpp_big_gpu_vllm() -> None:
     assert cls.call_args.kwargs["backend"] == "vllm"
 
 
+def test_llamacpp_on_gpu_prints_no_vllm_budget() -> None:
+    # llama.cpp has no GPU utilization share (util=0.0): no "0.00 GB" budget.
+    small = HardwareProfile(
+        ram_gb=32.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[8.0],
+        gpu_vram_free_gb=[6.2],
+    )
+    manager = _manager()
+    manager.reconcile.return_value = (
+        "cid",
+        False,
+        ResolvedVLLMArgs([], 0.0, 16384, 1, 5.0, 0.6, 1.2),
+    )
+    result, _ = _run([], manager, hw=small)
+    assert result.exit_code == 0, result.output
+    assert "GPU budget" not in result.output
+    assert "Runtime allocation: weights 5.0 GB" in result.output
+    assert "all layers on GPU" in result.output
+
+
 def test_llamacpp_probes_gguf_file() -> None:
     probed: list[tuple[str, ...]] = []
 
