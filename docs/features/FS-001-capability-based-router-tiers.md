@@ -4,7 +4,7 @@ title: "Capability-based router tiers"
 description: "Lets relaylm-auto decide which prompt complexity tiers stay local from what the local model can handle (its size and whether it runs on a GPU), so machines with no or a weak GPU send more prompts to the cloud."
 tags: [feature-spec]
 x-fs-id: FS-001
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: ""
@@ -116,3 +116,4 @@ None.
 ## 10. Changelog
 
 - 2026-12-11: created.
+- 2026-12-11: implemented.
