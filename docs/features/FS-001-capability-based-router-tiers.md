@@ -78,7 +78,7 @@ routing:
   local_tiers: [SIMPLE]   # unset = automatic from model size and device
 ```
 
-The thresholds fall between registry sizes, so every registry model lands in exactly one level. The 14B line keeps today's `SIMPLE` + `MEDIUM` split for the 14.8B models, which that split was tuned on. The 30B line gives `COMPLEX` only to the 32.8B models. They are module constants, not config, and can be retuned once real routing data is available.
+The thresholds fall between registry sizes, so every registry model lands in exactly one level. The 14B line keeps today's `SIMPLE` + `MEDIUM` split for the 14.8B models, which that split was tuned on. The 30B line gives `COMPLEX` only to the 32.8B models. They are module constants, not config, and can be tuned again once real routing data is available.
 
 ## 5. Security and reliability
 
