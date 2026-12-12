@@ -323,6 +323,16 @@ class TestFS001CapabilityTiers:
         )
         assert litellm.routing_line(cfg) == line
 
+    def test_fs001_6_7_no_routing_line_without_usable_key(self) -> None:
+        # FS-001.6.7 (verifies FS-001.3.8): configured provider, no key -> none.
+        config = {
+            "providers": {
+                "openai": {"enabled": True, "keychain_service": "relaylm-nokey"}
+            }
+        }
+        cfg, _ = litellm.router_inputs("Qwen/Qwen3-14B", config)
+        assert litellm.routing_line(cfg) is None
+
     def test_fs001_6_8_14b_gpu_config_unchanged(self) -> None:
         # FS-001.6.8 (verifies FS-001.3.9): 14B on GPU is byte-identical to the
         # config generated before FS-001 (fixture captured from that code).

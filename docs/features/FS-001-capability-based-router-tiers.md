@@ -52,8 +52,8 @@ No design repository exists for relaylm. This spec is the design reference.
 - **FS-001.3.4** When no cloud provider has a usable key, every tier routes to the local model, whatever the capability level or override.
 - **FS-001.3.5** The complex-keyword rule (`keyword_tier_rules`) targets the lowest tier, in the order `SIMPLE`, `MEDIUM`, `COMPLEX`, `REASONING`, that routes to the cloud. If no tier routes to the cloud, the router config has no keyword rule.
 - **FS-001.3.6** `complexity_router_default_model` is the target of the `SIMPLE` tier, including when an override leaves `SIMPLE` out and that target is the cloud provider.
-- **FS-001.3.7** `on_gpu` is true when the backend is vLLM, or when it is llama.cpp and the hardware profile reports an NVIDIA GPU. Both `relaylm setup` and the router refresh after `relaylm provider add` pass it to `router_inputs`. The refresh gets it from `relaylm.hardware.detect()`, because it has no hardware profile of its own.
-- **FS-001.3.8** Whenever `_start_router` succeeds (new or reused container) and a cloud provider is configured, it prints one line `Routing: <local tiers> local; <cloud tiers> -> <first provider>`, built from the tier map in the generated LiteLLM config, with tiers in `TIERS` order and an empty half (with its `; `) left out. Example: `Routing: SIMPLE local; MEDIUM, COMPLEX, REASONING -> anthropic`. With no cloud provider it prints nothing.
+- **FS-001.3.7** `on_gpu` is true when the backend is vLLM, or when it is llama.cpp and the hardware profile reports an NVIDIA GPU. Both `relaylm setup` and the router refresh after `relaylm providers add` pass it to `router_inputs`. The refresh gets it from `relaylm.hardware.detect()`, because it has no hardware profile of its own.
+- **FS-001.3.8** Whenever `_start_router` succeeds (new or reused container) and at least one cloud provider has a usable key, it prints one line `Routing: <local tiers> local; <cloud tiers> -> <first provider>`, built from the tier map in the generated LiteLLM config, with tiers in `TIERS` order and an empty half (with its `; `) left out. Example: `Routing: SIMPLE local; MEDIUM, COMPLEX, REASONING -> anthropic`. With no provider that has a usable key (as in FS-001.3.4) it prints nothing.
 - **FS-001.3.9** On a GPU with a model of 14B or more, but under 30B, and with no override, the generated router config equals the config the current code generates, so these users' router containers keep their config signature and are not recreated.
 - **FS-001.3.10** An invalid `routing.local_tiers` stops `relaylm setup` before it starts or changes any container, and stops the provider-add refresh before it removes the running router.
 
@@ -117,3 +117,4 @@ None.
 
 - 2026-12-11: created.
 - 2026-12-11: implemented.
+- 2026-12-11: FS-001.3.7 names the `providers` command group; FS-001.3.8 requires a usable key, matching FS-001.3.4.
