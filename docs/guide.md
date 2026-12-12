@@ -582,7 +582,7 @@ Adding a provider updates a running router automatically.
 ### Listing Providers
 
 ```bash
-relaylm providers list-cmd
+relaylm providers list
 ```
 
 Example output:
@@ -1057,7 +1057,7 @@ If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
 **Solution**: Verify your API key is stored:
 
 ```bash
-relaylm providers list-cmd
+relaylm providers list
 ```
 
 If a provider shows "no key", re-add it:

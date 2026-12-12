@@ -347,6 +347,11 @@ def test_llamacpp_on_gpu_prints_no_vllm_budget() -> None:
     assert "all layers on GPU" in result.output
 
 
+def test_providers_list_command_name() -> None:
+    result = runner.invoke(app, ["providers", "list"])
+    assert result.exit_code == 0, result.output
+
+
 def test_llamacpp_probes_gguf_file() -> None:
     probed: list[tuple[str, ...]] = []
 

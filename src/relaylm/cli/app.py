@@ -974,7 +974,7 @@ def add(
         typer.echo(run_autoconfig().summary)
 
 
-@providers_app.command()
+@providers_app.command("list")
 def list_cmd() -> None:
     """List configured providers."""
     from relaylm.providers.manager import ProviderManager
