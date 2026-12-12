@@ -14,9 +14,13 @@ from relaylm.router.policy import (
 )
 
 
-def _tiers(cfg: dict) -> dict:
+def _auto(cfg: dict) -> dict:
     auto = next(m for m in cfg["model_list"] if m["model_name"] == litellm.AUTO_MODEL)
-    return auto["litellm_params"]["complexity_router_config"]["tiers"]
+    return auto["litellm_params"]
+
+
+def _tiers(cfg: dict) -> dict:
+    return _auto(cfg)["complexity_router_config"]["tiers"]
 
 
 class TestBuildConfig:
@@ -210,11 +214,6 @@ class TestRoutingPolicy:
 FIXTURES = Path(__file__).parent / "fixtures"
 ANTHROPIC = {"anthropic": {}}
 ALL_TIERS = ["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"]
-
-
-def _auto(cfg: dict) -> dict:
-    auto = next(m for m in cfg["model_list"] if m["model_name"] == litellm.AUTO_MODEL)
-    return auto["litellm_params"]
 
 
 class TestFS001CapabilityTiers:

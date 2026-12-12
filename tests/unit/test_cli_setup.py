@@ -745,3 +745,15 @@ def test_fs001_6_10_provider_refresh_rejects_before_remove(
     assert result.exit_code != 0
     assert "routing.local_tiers" in result.output
     router.remove.assert_not_called()
+
+
+def test_setup_rejects_bad_complex_keywords_before_containers(
+    fs001_config: None,
+) -> None:
+    # A config typo fails before the (slow) model download, not at the router.
+    save_config({"routing": {"complex_keywords": "refactor"}})
+    manager = _manager()
+    result, _ = _run([], manager)
+    assert result.exit_code != 0
+    assert "routing.complex_keywords" in result.output
+    manager.reconcile.assert_not_called()

@@ -156,11 +156,12 @@ def _pick_model(
 
 
 def _check_routing(config: dict[str, Any]) -> None:
-    """Fail on a bad ``routing.local_tiers`` before any container changes."""
-    from relaylm.router.policy import resolve_local_tiers
+    """Fail on a bad ``routing.*`` setting before any container changes."""
+    from relaylm.router.policy import complex_keywords, resolve_local_tiers
 
     try:
         resolve_local_tiers(config, 0.0, False)  # validates only
+        complex_keywords(config)
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -803,7 +804,7 @@ def setup(
                 host=bind if team else "127.0.0.1",
                 workers=workers,
                 team=team,
-                on_gpu=backend == "vllm" or hardware.has_nvidia_gpu,
+                on_gpu=use_gpu,  # what the model server was started with
             )
             if started is None:
                 raise typer.Exit(code=1)
