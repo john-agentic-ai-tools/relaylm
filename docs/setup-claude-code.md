@@ -156,4 +156,4 @@ Prompts that contain words such as `refactor`, `migrate`, `root cause` or
 | Warning about two credential sources | You are also logged in with a subscription. That is fine, because the token wins. To silence the warning, run `/logout`. |
 | `Unexpected value(s)` or `Extra inputs are not permitted` | Add `"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"` to `env`. |
 | Simple prompts fail with a context-length error | Claude Code's system prompt and tools take many tokens and may not fit the local model's context. Use a model with a longer context, or set `ANTHROPIC_MODEL` to `anthropic` to send everything to Claude. |
-| Complex prompt stays local | The prompt has no complex keyword, and the scorer rated it simple. Add a keyword to `routing.complex_keywords`. |
+| Complex prompt stays local | The prompt has no complex keyword, and the scorer rated it a tier your local model serves (setup prints the split). Add a keyword to `routing.complex_keywords`, or set `routing.local_tiers`; see [Local Tiers](config.md#local-tiers). |

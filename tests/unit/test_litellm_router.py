@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -5,12 +6,21 @@ import yaml
 
 from relaylm.providers.keychain import store_key
 from relaylm.router import litellm
-from relaylm.router.policy import complex_keywords
+from relaylm.router.policy import (
+    DEFAULT_COMPLEX_KEYWORDS,
+    complex_keywords,
+    local_tiers,
+    resolve_local_tiers,
+)
+
+
+def _auto(cfg: dict) -> dict:
+    auto = next(m for m in cfg["model_list"] if m["model_name"] == litellm.AUTO_MODEL)
+    return auto["litellm_params"]
 
 
 def _tiers(cfg: dict) -> dict:
-    auto = next(m for m in cfg["model_list"] if m["model_name"] == litellm.AUTO_MODEL)
-    return auto["litellm_params"]["complexity_router_config"]["tiers"]
+    return _auto(cfg)["complexity_router_config"]["tiers"]
 
 
 class TestBuildConfig:
@@ -196,8 +206,152 @@ class TestRoutingPolicy:
             },
             "routing": {"complex_keywords": ["banana"]},
         }
-        cfg, _ = litellm.router_inputs("m", config)
+        # 14B on a GPU: COMPLEX is the lowest cloud tier (FS-001.3.5).
+        cfg, _ = litellm.router_inputs("Qwen/Qwen3-14B", config)
         assert self._rules(cfg) == [{"tier": "COMPLEX", "keywords": ["banana"]}]
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+ANTHROPIC = {"anthropic": {}}
+ALL_TIERS = ["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"]
+
+
+class TestFS001CapabilityTiers:
+    """FS-001 Capability-based router tiers, acceptance criteria 6.1-6.9."""
+
+    def test_fs001_6_1_local_tiers_by_size_and_device(self) -> None:
+        # FS-001.6.1 (verifies FS-001.3.1): split from model size and device.
+        assert local_tiers(32.8, True) == ["SIMPLE", "MEDIUM", "COMPLEX"]
+        assert local_tiers(14.8, True) == ["SIMPLE", "MEDIUM"]
+        assert local_tiers(8.2, True) == ["SIMPLE"]
+        assert local_tiers(32.8, False) == ["SIMPLE"]
+        for size, gpu in [(32.8, True), (14.8, True), (8.2, True), (32.8, False)]:
+            assert "REASONING" not in local_tiers(size, gpu)
+
+    @pytest.mark.parametrize("size, gpu", [(32.8, True), (1.0, False)])
+    def test_fs001_6_2_override_normalised(self, size: float, gpu: bool) -> None:
+        # FS-001.6.2 (verifies FS-001.3.2): override wins whatever size/device.
+        config = {"routing": {"local_tiers": ["simple", "Reasoning"]}}
+        assert resolve_local_tiers(config, size, gpu) == ["SIMPLE", "REASONING"]
+        empty = {"routing": {"local_tiers": []}}
+        assert resolve_local_tiers(empty, size, gpu) == []
+
+    @pytest.mark.parametrize("bad", [["FAST"], "SIMPLE"])
+    def test_fs001_6_2_override_rejected(self, bad: object) -> None:
+        # FS-001.6.2 (verifies FS-001.3.2): invalid override names the key.
+        with pytest.raises(ValueError, match="routing.local_tiers"):
+            resolve_local_tiers({"routing": {"local_tiers": bad}}, 14.8, True)
+
+    def test_fs001_6_3_simple_only_split(self) -> None:
+        # FS-001.6.3 (verifies FS-001.3.3, FS-001.3.6): SIMPLE local, rest cloud.
+        cfg = litellm.build_litellm_config(
+            "m", ANTHROPIC, ["anthropic"], context_tokens=16384, local_tiers=["SIMPLE"]
+        )
+        assert _tiers(cfg) == {
+            "SIMPLE": "local-auto",
+            "MEDIUM": "anthropic",
+            "COMPLEX": "anthropic",
+            "REASONING": "anthropic",
+        }
+        assert _auto(cfg)["complexity_router_default_model"] == "local-auto"
+
+    def test_fs001_6_4_no_provider_all_local(self) -> None:
+        # FS-001.6.4 (verifies FS-001.3.4): no cloud, every tier local.
+        cfg = litellm.build_litellm_config("m", {}, [], ["refactor"], local_tiers=[])
+        assert set(_tiers(cfg).values()) == {"local"}
+        assert "keyword_tier_rules" not in _auto(cfg)["complexity_router_config"]
+
+    @pytest.mark.parametrize(
+        "local, rule_tier",
+        [
+            (["SIMPLE"], "MEDIUM"),
+            (["SIMPLE", "MEDIUM", "COMPLEX"], "REASONING"),
+            (ALL_TIERS, None),
+        ],
+    )
+    def test_fs001_6_5_keyword_rule_targets_lowest_cloud_tier(
+        self, local: list[str], rule_tier: str | None
+    ) -> None:
+        # FS-001.6.5 (verifies FS-001.3.5): keyword rule on lowest cloud tier.
+        cfg = litellm.build_litellm_config(
+            "m", ANTHROPIC, [], ["refactor"], local_tiers=local
+        )
+        rules = _auto(cfg)["complexity_router_config"].get("keyword_tier_rules")
+        expected = (
+            None
+            if rule_tier is None
+            else [{"tier": rule_tier, "keywords": ["refactor"]}]
+        )
+        assert rules == expected
+
+    def test_fs001_6_6_router_inputs_cpu_split(self) -> None:
+        # FS-001.6.6 (verifies FS-001.3.7): on_gpu=False gives the SIMPLE split.
+        store_key("relaylm-anthropic", "sk-ant-test")
+        config = {
+            "providers": {
+                "anthropic": {"enabled": True, "keychain_service": "relaylm-anthropic"}
+            }
+        }
+        cfg, _ = litellm.router_inputs("Qwen/Qwen3-14B-AWQ", config, on_gpu=False)
+        tiers = _tiers(cfg)
+        assert tiers["SIMPLE"] == "local"
+        assert tiers["MEDIUM"] == tiers["COMPLEX"] == tiers["REASONING"] == "anthropic"
+
+    @pytest.mark.parametrize(
+        "providers, local, line",
+        [
+            (
+                ANTHROPIC,
+                ["SIMPLE"],
+                "Routing: SIMPLE local; MEDIUM, COMPLEX, REASONING -> anthropic",
+            ),
+            (
+                ANTHROPIC,
+                [],
+                "Routing: SIMPLE, MEDIUM, COMPLEX, REASONING -> anthropic",
+            ),
+            ({}, ["SIMPLE"], None),
+        ],
+    )
+    def test_fs001_6_7_routing_line(
+        self, providers: dict, local: list[str], line: str | None
+    ) -> None:
+        # FS-001.6.7 (verifies FS-001.3.8): the routing line, or none w/o cloud.
+        cfg = litellm.build_litellm_config(
+            "m", providers, ["anthropic"], local_tiers=local
+        )
+        assert litellm.routing_line(cfg) == line
+
+    def test_fs001_6_7_no_routing_line_without_usable_key(self) -> None:
+        # FS-001.6.7 (verifies FS-001.3.8): configured provider, no key -> none.
+        config = {
+            "providers": {
+                "openai": {"enabled": True, "keychain_service": "relaylm-nokey"}
+            }
+        }
+        cfg, _ = litellm.router_inputs("Qwen/Qwen3-14B", config)
+        assert litellm.routing_line(cfg) is None
+
+    def test_fs001_6_8_14b_gpu_config_unchanged(self) -> None:
+        # FS-001.6.8 (verifies FS-001.3.9): 14B on GPU is byte-identical to the
+        # config generated before FS-001 (fixture captured from that code).
+        cfg = litellm.build_litellm_config(
+            "Qwen/Qwen3-14B-AWQ",
+            ANTHROPIC,
+            ["anthropic"],
+            list(DEFAULT_COMPLEX_KEYWORDS),
+            16384,
+            local_tiers=local_tiers(14.8, True),
+        )
+        expected = (FIXTURES / "litellm_14b_gpu.yml").read_text(encoding="utf-8")
+        assert yaml.safe_dump(cfg, sort_keys=True) == expected
+
+    def test_fs001_6_9_default_model_follows_simple(self) -> None:
+        # FS-001.6.9 (verifies FS-001.3.6): SIMPLE left out -> default is cloud.
+        cfg = litellm.build_litellm_config(
+            "m", ANTHROPIC, ["anthropic"], local_tiers=["COMPLEX"]
+        )
+        assert _auto(cfg)["complexity_router_default_model"] == "anthropic"
 
 
 class TestLengthRouting:

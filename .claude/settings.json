@@ -1,6 +1,6 @@
 {
   "enabledPlugins": {
     "feature-spec@agentic-ai-tools": true,
-    "org-core": true
+    "org-core@agentic-ai-tools": true
   }
 }

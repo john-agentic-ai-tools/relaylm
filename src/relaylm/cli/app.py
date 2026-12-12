@@ -155,6 +155,18 @@ def _pick_model(
     )
 
 
+def _check_routing(config: dict[str, Any]) -> None:
+    """Fail on a bad ``routing.*`` setting before any container changes."""
+    from relaylm.router.policy import complex_keywords, resolve_local_tiers
+
+    try:
+        resolve_local_tiers(config, 0.0, False)  # validates only
+        complex_keywords(config)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 def _start_router(
     rt: str,
     router_port: int,
@@ -162,20 +174,23 @@ def _start_router(
     host: str = "127.0.0.1",
     workers: int | None = None,
     team: bool = False,
+    on_gpu: bool = True,
 ) -> tuple[str, dict[str, int]] | None:
     """Start or refresh the LiteLLM router. Return its URL and the context
     windows to save under ``router`` (``context``: local model, ``auto_context``:
     what relaylm-auto can take), or None on failure."""
     from relaylm.config.loader import load_config
     from relaylm.container.vllm import running_context
-    from relaylm.router.litellm import LiteLLMManager, router_inputs
+    from relaylm.router import litellm
 
-    mgr = LiteLLMManager(rt, port=router_port, host=host, workers=workers)
+    mgr = litellm.LiteLLMManager(rt, port=router_port, host=host, workers=workers)
     # The saved mode is from the last run; this run's flag decides.
     config = {**load_config(), "mode": "team" if team else None}
     try:
         context = running_context(rt)
-        litellm_config, env = router_inputs(local_model, config, context)
+        litellm_config, env = litellm.router_inputs(
+            local_model, config, context, on_gpu=on_gpu
+        )
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -186,6 +201,8 @@ def _start_router(
             err=True,
         )
         return None
+    if line := litellm.routing_line(litellm_config):
+        typer.echo(line)
     return mgr.endpoint_url, _windows(mgr.endpoint_url, litellm_config, env, context)
 
 
@@ -321,6 +338,8 @@ def setup(
             err=True,
         )
         raise typer.Exit(code=2)
+    if router != "none":
+        _check_routing(load_config())
     if native:
         from relaylm import native as native_mod
 
@@ -704,12 +723,14 @@ def setup(
             typer.echo("")
 
         if resolved is not None:
-            if total_vram_gb > 0:
+            # vLLM only: llama.cpp has no utilization share (util is 0.0).
+            if total_vram_gb > 0 and not llamacpp:
                 typer.echo(
                     f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
                     f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
                     f"{free_vram_gb:.1f} GB free)"
                 )
+            if total_vram_gb > 0:
                 typer.echo(
                     f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
                     f"overhead {resolved.overhead_gb:.1f} GB + "
@@ -783,6 +804,7 @@ def setup(
                 host=bind if team else "127.0.0.1",
                 workers=workers,
                 team=team,
+                on_gpu=use_gpu,  # what the model server was started with
             )
             if started is None:
                 raise typer.Exit(code=1)
@@ -912,6 +934,7 @@ def add(
     router_cfg = config.get("router", {})
     models = config.get("models", [])
     if router_cfg.get("type") == "litellm" and models:
+        from relaylm.hardware.detector import detect
         from relaylm.router.litellm import LiteLLMManager
 
         if config.get("install") == "native":
@@ -920,6 +943,7 @@ def add(
                 "--native --yes`."
             )
             return
+        _check_routing(config)
         typer.echo("Updating prompt router...")
         rt = config.get("container_runtime", "docker")
         router_port = router_cfg.get("port", 4000)
@@ -935,6 +959,7 @@ def add(
             host=host,
             workers=workers,
             team=config.get("mode") == "team",
+            on_gpu=detect().has_nvidia_gpu,
         )
         if started is None:
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
@@ -950,7 +975,7 @@ def add(
         typer.echo(run_autoconfig().summary)
 
 
-@providers_app.command()
+@providers_app.command("list")
 def list_cmd() -> None:
     """List configured providers."""
     from relaylm.providers.manager import ProviderManager

@@ -62,6 +62,7 @@ providers:
 | `agents.{name}.backup_file` | string | no | Copy of that file from before RelayLM changed it; `autoconfig revert` puts back the values RelayLM overwrote from it |
 | `pre_autoconfig` | object | no | The `agents` section as the first `relaylm autoconfig` found it; `autoconfig revert` restores it and removes this key |
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
+| `routing.local_tiers` | list of strings | no | Complexity tiers (`SIMPLE`, `MEDIUM`, `COMPLEX`, `REASONING`) the local model serves when a cloud provider is set up. Unset picks them from the local model's size and device; `[]` sends every tier to the cloud. See [Local Tiers](#local-tiers) |
 
 ### Routing Keywords
 
@@ -86,6 +87,34 @@ routing:
 
 Then re-run `relaylm setup` to apply. This setting belongs to RelayLM, not
 to LiteLLM, so it keeps working if RelayLM switches router.
+
+A prompt with a keyword goes to the lowest tier that is routed to the
+cloud, so it leaves the machine whatever the local tiers are.
+
+### Local Tiers
+
+When a cloud provider is set up, `relaylm setup` decides which complexity
+tiers stay on the local model from what the model can handle:
+
+| Local model | Tiers that stay local |
+|-------------|-----------------------|
+| GPU, 30B parameters or more | SIMPLE, MEDIUM, COMPLEX |
+| GPU, 14B to under 30B | SIMPLE, MEDIUM |
+| CPU only, or GPU under 14B | SIMPLE |
+
+The other tiers go to the first cloud provider in `fallback.order`. Without
+a cloud provider every tier stays local. Setup prints the split, for
+example `Routing: SIMPLE local; MEDIUM, COMPLEX, REASONING -> anthropic`.
+
+To choose the tiers yourself, set `routing.local_tiers`. It replaces the
+automatic choice, ignores case, and `[]` sends every tier to the cloud:
+
+```yaml
+routing:
+  local_tiers: [SIMPLE, MEDIUM]
+```
+
+Then re-run `relaylm setup` to apply.
 
 The generated router config lives at `~/.config/relaylm/router/litellm.yml`.
 It holds no API keys; keys reach the router container as environment

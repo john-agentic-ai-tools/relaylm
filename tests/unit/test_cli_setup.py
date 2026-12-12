@@ -1,13 +1,16 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner, Result
 
 from relaylm.cli.app import app
 from relaylm.config.loader import load_config, save_config
 from relaylm.container.vllm import ManagedContainer, ResolvedVLLMArgs
 from relaylm.hardware.detector import HardwareProfile
+from relaylm.providers.keychain import store_key
 
 runner = CliRunner()
 HW = HardwareProfile(
@@ -322,6 +325,33 @@ def test_small_gpu_uses_llamacpp_big_gpu_vllm() -> None:
     assert cls.call_args.kwargs["backend"] == "vllm"
 
 
+def test_llamacpp_on_gpu_prints_no_vllm_budget() -> None:
+    # llama.cpp has no GPU utilization share (util=0.0): no "0.00 GB" budget.
+    small = HardwareProfile(
+        ram_gb=32.0,
+        cpu_cores=8,
+        has_nvidia_gpu=True,
+        gpu_vram_gb=[8.0],
+        gpu_vram_free_gb=[6.2],
+    )
+    manager = _manager()
+    manager.reconcile.return_value = (
+        "cid",
+        False,
+        ResolvedVLLMArgs([], 0.0, 16384, 1, 5.0, 0.6, 1.2),
+    )
+    result, _ = _run([], manager, hw=small)
+    assert result.exit_code == 0, result.output
+    assert "GPU budget" not in result.output
+    assert "Runtime allocation: weights 5.0 GB" in result.output
+    assert "all layers on GPU" in result.output
+
+
+def test_providers_list_command_name() -> None:
+    result = runner.invoke(app, ["providers", "list"])
+    assert result.exit_code == 0, result.output
+
+
 def test_llamacpp_probes_gguf_file() -> None:
     probed: list[tuple[str, ...]] = []
 
@@ -516,7 +546,12 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
     overrides = manager.reconcile.call_args.kwargs["overrides"]
     assert overrides.team is True
     assert overrides.tensor_parallel_size == 2
-    assert start.call_args.kwargs == {"host": "0.0.0.0", "workers": 8, "team": True}
+    assert start.call_args.kwargs == {
+        "host": "0.0.0.0",
+        "workers": 8,
+        "team": True,
+        "on_gpu": True,  # FS-001.3.7: vLLM always runs on the GPU
+    }
     # Autoconfig is for developer machines, not the shared server.
     assert "agents" not in result.stdout  # the summary; warnings go to stderr
     saved = load_config()
@@ -612,3 +647,113 @@ def test_pick_model_keeps_a_running_model_it_cannot_measure() -> None:
     )
     assert chosen is current and hw is HW
     assert note == "llama.cpp is already running; keeping the configured model."
+
+
+# FS-001 Capability-based router tiers: CLI acceptance criteria.
+GPU_14B_CONFIG = {
+    "container_runtime": "podman",
+    "models": [{"name": "Qwen/Qwen3-14B-AWQ"}],
+    "router": {"type": "litellm", "port": 4100, "vllm_port": 8000},
+    "providers": {
+        "anthropic": {"enabled": True, "keychain_service": "relaylm-anthropic"}
+    },
+}
+SIMPLE_SPLIT = "Routing: SIMPLE local; MEDIUM, COMPLEX, REASONING -> anthropic"
+
+
+@pytest.fixture
+def fs001_config() -> Iterator[None]:
+    """Shared temp home: put the config back so overrides don't leak."""
+    before = load_config()
+    store_key("relaylm-anthropic", "sk-ant-test")
+    yield
+    save_config(before)
+
+
+def _router_inputs_spy() -> Any:
+    from relaylm.router import litellm
+
+    return patch.object(litellm, "router_inputs", wraps=litellm.router_inputs)
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_fs001_6_7_setup_prints_routing_line(fs001_config: None, reused: bool) -> None:
+    # FS-001.6.7 (verifies FS-001.3.8): routing line on new and reused router.
+    # FS-001.6.6 (verifies FS-001.3.7): CPU setup passes on_gpu=False.
+    save_config({"providers": GPU_14B_CONFIG["providers"]})
+    router = _router()
+    router.reconcile.return_value = ("rid", reused)
+    with _router_inputs_spy() as spy:
+        result, _ = _run([], _manager(), hw=LAPTOP, router=router, cloud=True)
+    assert result.exit_code == 0, result.output
+    assert spy.call_args.kwargs["on_gpu"] is False
+    assert SIMPLE_SPLIT in result.output
+
+
+def test_fs001_6_6_provider_refresh_without_gpu(fs001_config: None) -> None:
+    # FS-001.6.6 (verifies FS-001.3.7): the provider-add refresh detects the
+    # device itself; without a GPU a 14B model gets the SIMPLE split.
+    save_config(GPU_14B_CONFIG)
+    router = _router()
+    with (
+        patch("relaylm.router.litellm.LiteLLMManager", return_value=router),
+        patch("relaylm.hardware.detector.detect", return_value=LAPTOP),
+        patch("relaylm.container.vllm.running_context", return_value=16384),
+        _router_inputs_spy() as spy,
+    ):
+        result = runner.invoke(
+            app, ["providers", "add", "anthropic", "--key", "sk-ant-test", "--yes"]
+        )
+    assert result.exit_code == 0, result.output
+    assert spy.call_args.kwargs["on_gpu"] is False
+    litellm_config, _ = router.reconcile.call_args.args
+    tiers = litellm_config["model_list"][-1]["litellm_params"][
+        "complexity_router_config"
+    ]["tiers"]
+    assert tiers["SIMPLE"] == "local-auto"
+    assert tiers["MEDIUM"] == tiers["COMPLEX"] == tiers["REASONING"] == "anthropic"
+
+
+def test_fs001_6_10_setup_rejects_bad_override_before_containers(
+    fs001_config: None,
+) -> None:
+    # FS-001.6.10 (verifies FS-001.3.10): invalid override stops setup before
+    # any container is started or changed.
+    save_config({"routing": {"local_tiers": "SIMPLE"}})
+    manager = _manager()
+    router = _router()
+    with patch("relaylm.container.runtime.run_container") as run:
+        result, _ = _run([], manager, router=router)
+    assert result.exit_code != 0
+    assert "routing.local_tiers" in result.output
+    manager.reconcile.assert_not_called()
+    router.reconcile.assert_not_called()
+    run.assert_not_called()
+
+
+def test_fs001_6_10_provider_refresh_rejects_before_remove(
+    fs001_config: None,
+) -> None:
+    # FS-001.6.10 (verifies FS-001.3.10): invalid override stops the refresh
+    # before the running router is removed.
+    save_config({**GPU_14B_CONFIG, "routing": {"local_tiers": "SIMPLE"}})
+    router = _router()
+    with patch("relaylm.router.litellm.LiteLLMManager", return_value=router):
+        result = runner.invoke(
+            app, ["providers", "add", "anthropic", "--key", "sk-ant-test", "--yes"]
+        )
+    assert result.exit_code != 0
+    assert "routing.local_tiers" in result.output
+    router.remove.assert_not_called()
+
+
+def test_setup_rejects_bad_complex_keywords_before_containers(
+    fs001_config: None,
+) -> None:
+    # A config typo fails before the (slow) model download, not at the router.
+    save_config({"routing": {"complex_keywords": "refactor"}})
+    manager = _manager()
+    result, _ = _run([], manager)
+    assert result.exit_code != 0
+    assert "routing.complex_keywords" in result.output
+    manager.reconcile.assert_not_called()

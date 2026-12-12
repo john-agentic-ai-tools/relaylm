@@ -30,6 +30,38 @@ DEFAULT_COMPLEX_KEYWORDS = (
 )
 
 
+TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+# Between registry sizes: 14.8B models keep the SIMPLE+MEDIUM split the router
+# was tuned on; only the 32.8B models also take COMPLEX.
+STRONG_LOCAL_PARAMS_B = 14.0
+LARGE_LOCAL_PARAMS_B = 30.0
+
+
+def local_tiers(params_b: float, on_gpu: bool) -> list[str]:
+    """Complexity tiers the local model serves when a cloud provider exists."""
+    if on_gpu and params_b >= LARGE_LOCAL_PARAMS_B:
+        return list(TIERS[:3])
+    if on_gpu and params_b >= STRONG_LOCAL_PARAMS_B:
+        return list(TIERS[:2])
+    return list(TIERS[:1])
+
+
+def resolve_local_tiers(
+    config: dict[str, Any], params_b: float, on_gpu: bool
+) -> list[str]:
+    """`routing.local_tiers`, or the automatic split when unset."""
+    value = (config.get("routing") or {}).get("local_tiers")
+    if value is None:
+        return local_tiers(params_b, on_gpu)
+    if isinstance(value, list) and all(isinstance(t, str) for t in value):
+        chosen = {t.strip().upper() for t in value}
+        if chosen <= set(TIERS):
+            return [t for t in TIERS if t in chosen]
+    raise ValueError(
+        "routing.local_tiers in config.yml must be a list of: " + ", ".join(TIERS)
+    )
+
+
 def complex_keywords(config: dict[str, Any]) -> list[str]:
     """`routing.complex_keywords`, or the defaults when unset. [] disables."""
     value = (config.get("routing") or {}).get("complex_keywords")

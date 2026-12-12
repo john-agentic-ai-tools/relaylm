@@ -9,6 +9,7 @@ import secrets
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from typing import Any
 
 import yaml
@@ -31,9 +32,10 @@ from relaylm.container.vllm import (
     NETWORK,
     VLLM_ALIAS,
 )
+from relaylm.models.selector import resolve_specs
 from relaylm.providers.keychain import get_key, store_key
 from relaylm.providers.manager import DEFAULT_MODELS, DEFAULT_URLS
-from relaylm.router.policy import complex_keywords
+from relaylm.router.policy import TIERS, complex_keywords, resolve_local_tiers
 
 ROUTERS = ("litellm", "none")
 # Pinned: the auto-router config keys are still beta upstream (since v1.94).
@@ -116,8 +118,12 @@ def build_litellm_config(
     *,
     api_base: str = CONTAINER_API_BASE,
     team: bool = False,
+    local_tiers: Sequence[str] = ("SIMPLE", "MEDIUM"),
 ) -> dict[str, Any]:
     """LiteLLM proxy config. `providers` holds only those with a usable key.
+
+    `local_tiers` stay on the local model; the rest go to the first cloud
+    provider (all tiers stay local without one).
 
     With `context_tokens` (the local server's window), prompts too long for
     it are refused before they reach it; `relaylm-auto` sends those to the
@@ -156,18 +162,12 @@ def build_litellm_config(
             easy = _LOCAL_AUTO
             model_list.append({"model_name": _LOCAL_AUTO, **local})
             router_settings["context_window_fallbacks"] = [{_LOCAL_AUTO: clouds}]
-    hard = cloud or LOCAL_MODEL
-    router_config: dict[str, Any] = {
-        "tiers": {
-            "SIMPLE": easy,
-            "MEDIUM": easy,
-            "COMPLEX": hard,
-            "REASONING": hard,
-        }
-    }
-    if cloud and keywords:
+    tiers = {t: cloud if cloud and t not in local_tiers else easy for t in TIERS}
+    router_config: dict[str, Any] = {"tiers": tiers}
+    lowest_cloud = next((t for t in TIERS if cloud and tiers[t] == cloud), None)
+    if lowest_cloud and keywords:
         router_config["keyword_tier_rules"] = [
-            {"tier": "COMPLEX", "keywords": keywords}
+            {"tier": lowest_cloud, "keywords": keywords}
         ]
     model_list.append(
         {
@@ -175,7 +175,7 @@ def build_litellm_config(
             "litellm_params": {
                 "model": "auto_router/complexity_router",
                 "complexity_router_config": router_config,
-                "complexity_router_default_model": easy,
+                "complexity_router_default_model": tiers["SIMPLE"],
             },
         }
     )
@@ -228,8 +228,13 @@ def router_inputs(
     context_tokens: int | None = None,
     *,
     api_base: str = CONTAINER_API_BASE,
+    on_gpu: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """(litellm config, container env with API keys) from relaylm's config."""
+    """(litellm config, container env with API keys) from relaylm's config.
+
+    `on_gpu`: whether the local model runs on a GPU; with its size it picks
+    which complexity tiers stay local.
+    """
     usable: dict[str, dict[str, Any]] = {}
     env: dict[str, str] = {"LITELLM_MASTER_KEY": master_key()}
     for name, (cfg, key) in _usable_providers(config).items():
@@ -237,6 +242,7 @@ def router_inputs(
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])
     keywords = complex_keywords(config)
+    params_b = resolve_specs([local_model])[0].params_b
     cfg = build_litellm_config(
         local_model,
         usable,
@@ -245,8 +251,29 @@ def router_inputs(
         context_tokens,
         api_base=api_base,
         team=config.get("mode") == "team",
+        local_tiers=resolve_local_tiers(config, params_b, on_gpu),
     )
     return cfg, env
+
+
+def routing_line(litellm_config: dict[str, Any]) -> str | None:
+    """`Routing: ... local; ... -> <provider>` for setup output, or None
+    without a cloud provider (everything is local then)."""
+    clouds = cloud_models(litellm_config)
+    if not clouds:
+        return None
+    auto = next(
+        m for m in litellm_config["model_list"] if m["model_name"] == AUTO_MODEL
+    )
+    tiers = auto["litellm_params"]["complexity_router_config"]["tiers"]
+    local = [t for t in TIERS if tiers[t] != clouds[0]]
+    remote = [t for t in TIERS if tiers[t] == clouds[0]]
+    parts = []
+    if local:
+        parts.append(f"{', '.join(local)} local")
+    if remote:
+        parts.append(f"{', '.join(remote)} -> {clouds[0]}")
+    return "Routing: " + "; ".join(parts)
 
 
 def config_signature(config_text: str, image: str, port: int) -> str:

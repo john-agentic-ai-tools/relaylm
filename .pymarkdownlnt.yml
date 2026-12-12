@@ -5,3 +5,7 @@ plugins:
     enabled: false
   md041:
     enabled: false
+extensions:
+  # docs/index.md and docs/features/ carry YAML front matter (feature-spec tool).
+  front-matter:
+    enabled: true
